@@ -28,6 +28,8 @@ ENV/
 # === FRIDAY runtime data ===
 data/*.json
 *.log
+# Memory exports (python -m agent memory export) contain personal data
+*.jsonl
 
 # === IDE / Editor ===
 .vscode/
