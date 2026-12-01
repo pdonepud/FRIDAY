@@ -315,10 +315,15 @@ Setup:
 Voice mode interactions:
 
 - Hold **Right Alt** to talk. Release to send the turn.
-- To interrupt Lily, press Right Alt — hold it and keep talking to say
-  something new, or tap it just to stop her. Talking over her without the key
-  also works, best with headphones; on laptop speakers it can take several
-  seconds because her voice echoes into the mic.
+- To interrupt Lily, press Right Alt — tap it to just stop her, or keep
+  holding to roll straight into your next turn (hold-to-talk). On the hold
+  path, **recording only starts once Lily has stopped**; words you say while
+  she is still finishing are not captured, so start speaking after she stops.
+  Pressing during the pause before she starts speaking also interrupts, but
+  recording still only starts after capture resumes — so speak after that,
+  not during the pause. Talking over her without the key also works, best
+  with headphones; on laptop speakers it can take several seconds because
+  her voice echoes into the mic.
 - Pass `--debug` to any invocation (`python -m agent --debug`,
   `python -m agent --debug --text`, `python -m agent --debug memory list`) to
   turn on DEBUG logging for FRIDAY's own loggers only — surfaces barge-in

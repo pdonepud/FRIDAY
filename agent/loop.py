@@ -388,24 +388,30 @@ async def _watch_press_during_speaking(
 def _drain_ptt_queue(
     ptt_queue: asyncio.Queue[ptt.PTTEvent | None],
     held: bool,
-) -> bool:
-    """Drain every pending event from ``ptt_queue`` and return final held state.
+) -> tuple[bool, bool]:
+    """Drain every pending event from ``ptt_queue`` and return ``(held, pump_dead)``.
 
     Walks the queue via ``get_nowait()``, tracking the PTT key's
     logical state as it goes (PRESSED → held=True, RELEASED →
-    held=False). Returns the final held state so ``voice_loop`` can
-    decide whether to resume capture directly in the next iteration
-    (``resume_capture``) under #108 C2 hold-to-talk — a quick tap
-    leaves ``held=False`` so the next turn starts from Phase 1 as
-    usual, a sustained hold leaves ``held=True`` so the next turn
-    skips the Phase 1 PRESSED wait.
+    held=False). Returns a ``(held, pump_dead)`` pair:
+
+    * ``held`` is the final held state so ``voice_loop`` can decide
+      whether to resume capture directly in the next iteration
+      (``resume_capture``) under #108 C2 hold-to-talk — a quick tap
+      leaves ``held=False`` so the next turn starts from Phase 1 as
+      usual, a sustained hold leaves ``held=True`` so the next turn
+      skips the Phase 1 PRESSED wait.
+    * ``pump_dead`` is True iff the pump sentinel was observed in the
+      queue. Callers MUST NOT set ``resume_capture`` when the pump is
+      dead: Phase 1's sentinel-check is the only path to the
+      ``return 2`` fatal exit, and ``resume_capture`` would skip it,
+      starting a doomed capture (``ptt_release`` already set → empty
+      transcript → ``[no speech]``) before the fatal exit runs.
 
     **Preserves the pump sentinel.** On ``None`` the sentinel is put
     back and the walk stops, so Phase 1's next ``ptt_queue.get()``
     still sees it and ``voice_loop`` still returns 2 per the
-    fatal-triage table (#108 C1). The returned ``held`` value is
-    whatever the walk had reached at sentinel time — immaterial on
-    the fatal path since the next iteration won't reach Phase 2.
+    fatal-triage table (#108 C1).
 
     Synchronous by design: ``get_nowait`` + ``put_nowait`` never
     await, so this is safe to call from any ``finally`` without
@@ -415,12 +421,12 @@ def _drain_ptt_queue(
         try:
             event = ptt_queue.get_nowait()
         except asyncio.QueueEmpty:
-            return held
+            return (held, False)
         if event is None:
             # Preserve the pump sentinel for Phase 1 to observe.
             with contextlib.suppress(Exception):
                 ptt_queue.put_nowait(None)
-            return held
+            return (held, True)
         if event == ptt.PTTEvent.PRESSED:
             held = True
         elif event == ptt.PTTEvent.RELEASED:
@@ -1259,13 +1265,19 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 # walk starts mid-hold; every other path starts from
                 # released. #108 C2: ``resume_capture`` promotes to
                 # the next iteration only when the force path's walk
-                # ends with the key still held — Flux-path barge-ins
-                # and all other endings never resume capture.
-                held_after_drain = _drain_ptt_queue(
+                # ends with the key still held AND the pump is still
+                # alive — Flux-path barge-ins, all other endings, and
+                # any force-barge-in whose drain saw the pump sentinel
+                # never resume capture. (A pump-dead resume would
+                # bypass Phase 1's sentinel check, start a doomed
+                # capture, and defer the fatal ``return 2``.)
+                held_after_drain, pump_dead_after_drain = _drain_ptt_queue(
                     ptt_queue,
                     held=_force_barge_in_this_turn,
                 )
-                resume_capture = _force_barge_in_this_turn and held_after_drain
+                resume_capture = (
+                    _force_barge_in_this_turn and held_after_drain and not pump_dead_after_drain
+                )
     finally:
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
