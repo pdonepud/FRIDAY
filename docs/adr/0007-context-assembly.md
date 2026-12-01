@@ -1,7 +1,8 @@
 # ADR 0007 — Context assembly and token budget
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-10-05
+**Amended:** 2026-12-01 (ADR-0008 — tool definitions count as fixed cost alongside the base system prompt; overall 8,000-token budget unchanged)
 
 ## Context
 
@@ -68,6 +69,22 @@ One line, structured enough to grep, tuned to help us notice when the budget is 
 - Does not maintain the buffer (that is `agent/buffer.py`'s job, ADR-0006).
 
 Assembly is a reducer: inputs → one `(system_prompt, messages)` tuple ready to splat into `messages.create(system=..., messages=...)`.
+
+## Amendments
+
+### 2026-12-01 — Tool-definition fixed cost (ADR-0008)
+
+Once ADR-0008 ships and `agent/tools/` is active, every `messages.create` call includes a `tools=[...]` array whose JSON-schema serialization consumes input tokens. The three Tier-5 tool schemas together estimate at ~1,000 tokens — large enough that treating them as "free" would silently eat most of ADR-0007's 20% safety margin.
+
+Amendment:
+
+- **Scope clarified.** `_CONTEXT_BUDGET_TOKENS = 8000` governs **pre-request assembly** — the system prompt, memory section, buffer turns, and current user turn that `build_messages` produces. It does *not* govern the full `messages.create` payload once tool rounds grow the input within a single turn.
+- `build_messages` counts the active `ToolRegistry`'s serialized schemas via the existing tiktoken counter and adds the result to the fixed-cost total alongside `base_system` tokens and the current user turn's role overhead. The pruning budget for memories and buffer is `_PRUNE_TARGET - (fixed_cost + tool_defs_cost)`. The 20% safety margin absorbs the add at assembly time.
+- **Within a single user turn**, tool-use / tool-result rounds accumulate up to ADR-0008's round cap × per-tool result cap (3 × 2,000 = 6,000 tokens worst case; `disable_parallel_tool_use: true` keeps each round to one tool call so the arithmetic holds). Worst-case per-request size on the final call is roughly 8,000 pre-request + 6,000 of accumulated tool-round content ≈ 14,000 input tokens. That exceeds `_CONTEXT_BUDGET_TOKENS`, by design: 8,000 is a cost / latency target, not the model's context limit (claude-sonnet-4-6 is 200k, 1M under the extended-context beta — orders of magnitude of headroom remain).
+- The buffer never sees `tool_use` or `tool_result` blocks per ADR-0008 Decision 8, so tool-round growth stays scoped to the single turn that produced it — no cross-turn amplification.
+- `event=budget_estimate_drift` telemetry continues to surface over-budget **assemblies** (pre-request) without changes. It does not and should not fire on tool-round growth within a turn — that growth is bounded by ADR-0008 Decision 5 arithmetic, not by the pre-request budget. If the drift log starts firing frequently because tool schemas are tight against the budget, the response is to tune the schemas or shrink the result cap — not to raise `_CONTEXT_BUDGET_TOKENS`.
+
+See ADR-0008 Decision 5 for the full reasoning and ADR-0008's Implementation Notes for the issue (loop-wiring) that lands the code change.
 
 ## Consequences
 
