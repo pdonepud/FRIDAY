@@ -312,6 +312,19 @@ Setup:
 3. Run the agent — text mode (`python -m agent --text`) needs
    `ANTHROPIC_API_KEY`; voice mode (default) needs all three keys.
 
+Voice mode interactions:
+
+- Hold **Right Alt** to talk. Release to send the turn.
+- To interrupt Lily, press Right Alt — hold it and keep talking to say
+  something new, or tap it just to stop her. Talking over her without the key
+  also works, best with headphones; on laptop speakers it can take several
+  seconds because her voice echoes into the mic.
+- Pass `--debug` to any invocation (`python -m agent --debug`,
+  `python -m agent --debug --text`, `python -m agent --debug memory list`) to
+  turn on DEBUG logging for FRIDAY's own loggers only — surfaces barge-in
+  timing records and the hold-to-talk resume breadcrumb without flooding the
+  console with third-party SDK chatter.
+
 `.env` is gitignored via `.gitignore` — never commit it, never paste
 keys into a chat or public log.
 

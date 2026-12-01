@@ -114,6 +114,44 @@ def test_each_canonical_trigger_passes_through_to_observer(trigger: str) -> None
 
 
 # ---------------------------------------------------------------------------
+# #108 C5: SPEAKING -> BARGE_IN accepts the "force" trigger with a
+# BargeInEvent(source="force") payload and still sets barge_in_event.
+# ---------------------------------------------------------------------------
+
+
+def test_force_trigger_is_registered() -> None:
+    """``"force"`` is part of the canonical TRIGGERS tuple (#108).
+
+    Added for PTT-press barge-in during SPEAKING; the Trigger Literal
+    in ``agent/turn_state.py`` and the runtime TRIGGERS tuple must stay
+    in sync.
+    """
+    assert "force" in TRIGGERS
+
+
+def test_speaking_to_barge_in_accepts_force_trigger_and_sets_event() -> None:
+    """SPEAKING -> BARGE_IN with trigger="force" + BargeInEvent payload
+    notifies observers and sets ``barge_in_event`` (#108)."""
+    from agent.events import BargeInEvent
+
+    sm = TurnStateMachine()
+    _walk_to(sm, TurnState.SPEAKING)
+    assert sm.current() == TurnState.SPEAKING
+    assert not sm.barge_in_event.is_set()
+
+    observer = MagicMock(name="obs-force-barge-in")
+    sm.on_change(observer)
+
+    payload = BargeInEvent(at=0.0, source="force", confidence=None)
+    accepted = sm.transition(TurnState.BARGE_IN, trigger="force", payload=payload)
+
+    assert accepted is True
+    assert sm.current() == TurnState.BARGE_IN
+    assert sm.barge_in_event.is_set()
+    observer.assert_called_once_with(TurnState.SPEAKING, TurnState.BARGE_IN, "force", payload)
+
+
+# ---------------------------------------------------------------------------
 # Illegal transitions — WARNING logged, state unchanged, no observer fire
 # ---------------------------------------------------------------------------
 

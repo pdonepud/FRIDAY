@@ -1401,14 +1401,21 @@ async def test_ptt_release_eot_in_grace_no_force_end(monkeypatch):
 
 
 async def test_ptt_release_grace_expires_sends_force_end(monkeypatch, caplog):
-    """Grace expires with no natural EOT → WARNING logged + ``ForceEndTurn`` sent."""
+    """Grace expires with no natural EOT → DEBUG logged + ``ForceEndTurn`` sent.
+
+    #108 demoted this record from WARNING to DEBUG because grace
+    expiry is the designed path on short PTT turns, not a degraded
+    condition. The record is still emitted and visible under
+    ``python -m agent --debug``; the test asserts the level change
+    and that no WARNING record for the same message leaks.
+    """
     socket = FakeAsyncSocket(
         post_force_end=[_turn_info_end_of_turn(transcript="forced", trigger="manual")]
     )
     _install_fake_client(monkeypatch, socket)
 
     ptt_release = asyncio.Event()
-    with caplog.at_level(logging.WARNING, logger="agent.stt"):
+    with caplog.at_level(logging.DEBUG, logger="agent.stt"):
         task = asyncio.create_task(transcribe(_empty_chunks(), ptt_release))
         await asyncio.sleep(0.02)
         ptt_release.set()
@@ -1416,12 +1423,11 @@ async def test_ptt_release_grace_expires_sends_force_end(monkeypatch, caplog):
 
     assert result == "forced"
     assert socket.force_end_turn_count == 1
-    grace_warnings = [
-        r
-        for r in caplog.records
-        if r.levelno == logging.WARNING and "PTT release grace expired" in r.getMessage()
-    ]
-    assert grace_warnings, "expected WARNING on grace expiry"
+    grace_records = [r for r in caplog.records if "PTT release grace expired" in r.getMessage()]
+    assert grace_records, "expected a grace-expiry record"
+    assert all(r.levelno == logging.DEBUG for r in grace_records), (
+        "#108: grace-expiry must log at DEBUG, not WARNING"
+    )
 
 
 async def test_ptt_release_eager_then_eot_in_grace(monkeypatch):
@@ -2132,6 +2138,62 @@ async def test_detect_barge_in_production_constant_default_is_150ms():
     the ADR-0005 Decision 2 ballpark the detector picks up when the
     caller doesn't override ``confirmation_ms``."""
     assert BARGEIN_CONFIRM_MS == 150
+
+
+# ---------------------------------------------------------------------------
+# #108 C4: three DEBUG timing records (Flux connect, first StartOfTurn,
+# confirmed) for diagnosing voice-barge-in latency under --debug.
+# ---------------------------------------------------------------------------
+
+
+async def test_detect_barge_in_emits_three_debug_timing_records(
+    monkeypatch, fast_bargein_confirm, caplog
+):
+    """``detect_barge_in`` under --debug surfaces three DEBUG records:
+    Flux connect latency, first StartOfTurn, and confirmed barge-in.
+
+    These are the diagnostic lines the #108 plan calls out for the
+    "voice barge-in took ~15s" symptom. They stay DEBUG so the
+    default console remains quiet; a user passes ``--debug`` to see
+    them (``logging.getLogger("agent").setLevel(logging.DEBUG)``
+    installed by ``agent.loop.run``).
+    """
+    socket = FakeAsyncSocket(
+        pre_messages=[
+            _turn_info_update("StartOfTurn"),
+            json.dumps(
+                {
+                    "type": "TurnInfo",
+                    "request_id": "test",
+                    "sequence_id": 2,
+                    "event": "Update",
+                    "turn_index": 0,
+                    "audio_window_start": 0.0,
+                    "audio_window_end": 0.2,
+                    "transcript": "hi",
+                    "words": [],
+                    "end_of_turn_confidence": 0.3,
+                }
+            ),
+        ],
+        exhaust_after_messages=True,
+    )
+    _install_fake_client(monkeypatch, socket)
+
+    barge_in_event = asyncio.Event()
+    with caplog.at_level(logging.DEBUG, logger="agent.stt"):
+        await asyncio.wait_for(
+            detect_barge_in(_mock_mic(), barge_in_event),
+            timeout=1.0,
+        )
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    connect_lines = [m for m in messages if "Flux connect took" in m]
+    first_start_lines = [m for m in messages if "first StartOfTurn at" in m]
+    confirmed_lines = [m for m in messages if "barge-in confirmed at" in m]
+    assert len(connect_lines) == 1, f"missing Flux connect DEBUG record: {messages!r}"
+    assert len(first_start_lines) == 1, f"missing first-StartOfTurn DEBUG record: {messages!r}"
+    assert len(confirmed_lines) == 1, f"missing confirmed-at DEBUG record: {messages!r}"
 
 
 # ---------------------------------------------------------------------------

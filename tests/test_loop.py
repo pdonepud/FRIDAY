@@ -117,12 +117,21 @@ def _neutralize_loop_wirings_101(monkeypatch):
 
 
 async def _scripted_async_gen(script):
-    """Yield / raise per the script tuples, then exhaust."""
+    """Yield / raise / wait per the script tuples, then exhaust.
+
+    Supports a third action, ``("wait", asyncio.Event)``, so #108's
+    per-turn drain-every-turn semantics can be tested deterministically:
+    the generator pauses at the barrier until the test sets the event,
+    letting turn N's PTT events only land in the queue after turn N-1
+    has fully quiesced.
+    """
     for action, payload in script:
         if action == "yield":
             yield payload
         elif action == "raise":
             raise payload
+        elif action == "wait":
+            await payload.wait()
         else:  # pragma: no cover — guard against test typos
             raise AssertionError(f"bad scripted action: {action!r}")
 
@@ -167,6 +176,35 @@ class _TrackedAsyncGen:
 
     async def athrow(self, exc_type, exc=None, tb=None):
         return await self._inner.athrow(exc_type, exc, tb)
+
+
+def _signal_after_drain_n(monkeypatch, n: int) -> asyncio.Event:
+    """Return an ``asyncio.Event`` set exactly after the N-th
+    ``_drain_ptt_queue`` call.
+
+    #108 added an unconditional per-turn PTT queue drain that runs in
+    the per-turn finally; its effect on tests that pre-populate the
+    ptt_script with multiple turns' events is to consume turn N+1's
+    queued events as "stale." Tests that need turn N+1's events to
+    SURVIVE must pace them by waiting on this event before yielding
+    them from the ptt_script. N=1 waits past turn 1's drain, N=2 past
+    turn 2's, and so on.
+    """
+    import agent.loop as _loop
+
+    event = asyncio.Event()
+    call_count = {"n": 0}
+    original = _loop._drain_ptt_queue
+
+    def _wrapper(q, held):
+        result = original(q, held)
+        call_count["n"] += 1
+        if call_count["n"] == n:
+            event.set()
+        return result
+
+    monkeypatch.setattr(_loop, "_drain_ptt_queue", _wrapper)
+    return event
 
 
 def _set_voice_argv(monkeypatch):
@@ -773,11 +811,15 @@ async def test_voice_mode_phase5_recoverable_pops_and_continues(
 
         return _passthrough()
 
+    # #108 pacing: turn 2 events must land AFTER turn 1's per-turn
+    # drain runs, else the C1 drain consumes them as stale.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured_messages = _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -823,10 +865,15 @@ async def test_voice_mode_recovers_from_stt_error_before_release(monkeypatch, ca
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    # #108 pacing: turn 2 events must land AFTER turn 1's per-turn
+    # drain runs. Turn 1 errors out before Phase 5 (STT fails), so the
+    # drain still fires in the per-turn finally.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured_messages = _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -873,11 +920,14 @@ async def test_voice_mode_phase5_cancellederror_uncancels_and_continues(monkeypa
             raise asyncio.CancelledError
         return
 
+    # #108 pacing: pace turn 2 events behind turn 1's per-turn drain.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured_messages = _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -988,11 +1038,14 @@ async def test_voice_mode_phase5_playback_error_prints_text_reply(monkeypatch, c
             pass
         raise audio.AudioPlaybackError("output stream stalled (10 consecutive underflows)")
 
+    # #108 pacing: pace turn 2 events behind turn 1's per-turn drain.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -1032,11 +1085,14 @@ async def test_voice_mode_phase5_playback_error_empty_collect(monkeypatch, capsy
     async def _playback_dies_before_any_chunk(chunks, *_a, **_kw):
         raise audio.AudioPlaybackError("device unplugged before first frame")
 
+    # #108 pacing: pace turn 2 events behind turn 1's per-turn drain.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured_messages = _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -1561,11 +1617,19 @@ async def test_voice_mode_barge_in_fires_speaking_to_barge_in(monkeypatch, capsy
 async def test_voice_mode_barge_in_discards_user_turn(monkeypatch, capsys):
     """BARGE_IN pops the pending user turn from messages — the user
     interrupted, so the half-spoken reply doesn't commit to history
-    for Claude's next turn. Matches the SIGINT-stopped pattern."""
+    for Claude's next turn. Matches the SIGINT-stopped pattern.
+
+    #108 pacing: turn 2's PRESSED/RELEASED must land in ``ptt_queue``
+    AFTER turn 1's per-turn drain runs, otherwise the C1 drain would
+    consume them as "stale." ``_signal_after_drain_n(1)`` fires once
+    the first drain completes; the ptt_script waits on that barrier
+    before yielding turn 2's events.
+    """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
 
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured_messages_ref = {"val": None}
 
     async def _fire_barge_in(event: asyncio.Event) -> None:
@@ -1577,6 +1641,7 @@ async def test_voice_mode_barge_in_discards_user_turn(monkeypatch, capsys):
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -1689,11 +1754,14 @@ async def test_voice_mode_empty_synth_stream_takes_thinking_to_listening_directl
 
     monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
 
+    # #108 pacing: pace turn 2 events behind turn 1's per-turn drain.
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
     captured = _install_voice_pipeline_mocks(
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
@@ -2726,3 +2794,722 @@ def test_text_loop_session_and_writer_persist_across_restart(tmp_path):
         f"subprocess B failed to find persisted Turn: "
         f"stdout={result_b.stdout!r} stderr={result_b.stderr!r}"
     )
+
+
+# =================================================================
+# #108 — PTT-press barge-in (hold-to-talk), stale-PTT drain, --debug
+# =================================================================
+
+
+def _coordinated_ptt_gen(script):
+    """Build an async generator that yields PTT events per a script
+    supporting ``asyncio.Event`` coordination.
+
+    Delegates to :func:`_scripted_async_gen`, which already supports
+    the ``("yield", event)`` / ``("raise", exc)`` / ``("wait", event)``
+    vocabulary. Kept as its own symbol so the #108 call sites read
+    intent-first ("coordinated PTT generator").
+    """
+    return _scripted_async_gen(script)
+
+
+def _install_108_voice_mocks(
+    monkeypatch,
+    *,
+    ptt_script,
+    stt_results,
+    sentences=("ok.",),
+    synth_result=(b"a",),
+    on_detect_entered=None,
+):
+    """Voice-mode fakes tailored for the #108 tests.
+
+    Returns ``captured_messages`` (same shape as
+    ``_install_voice_pipeline_mocks``). Differences from the stock
+    helper:
+
+    * PTT generator supports the ``("wait", Event())`` action.
+    * ``_fake_detect_barge_in`` fires ``on_detect_entered`` (an
+      ``asyncio.Event`` or a callable) at SPEAKING entry so the test
+      can time a PRESSED to land after SPEAKING.
+    * Never fires a Flux-side barge-in on its own — only PTT-press
+      force barge-ins exercise the path under test.
+    """
+    monkeypatch.setattr("agent.ptt.events", lambda: _coordinated_ptt_gen(ptt_script))
+    monkeypatch.setattr("agent.audio.capture", lambda *a, **kw: _scripted_async_gen([]))
+    monkeypatch.setattr("agent.audio.probe_input_device", lambda *a, **kw: None)
+    monkeypatch.setattr("agent.audio.probe_output_device", lambda *a, **kw: None)
+
+    stt_call_count = {"n": 0}
+
+    async def _fake_transcribe(_chunks, _release):
+        idx = stt_call_count["n"]
+        stt_call_count["n"] += 1
+        result = stt_results[idx]
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr("agent.stt.transcribe", _fake_transcribe)
+
+    captured_messages: list = []
+
+    def _fake_stream_sentences(messages, _system):
+        captured_messages.append([dict(m) for m in messages])
+        return _scripted_async_gen([("yield", s) for s in sentences])
+
+    monkeypatch.setattr("agent.loop.stream_sentences", _fake_stream_sentences)
+
+    def _fake_synthesize(text_chunks):
+        async def _passthrough():
+            async for _ in text_chunks:
+                pass
+            for b in synth_result:
+                yield b
+
+        return _passthrough()
+
+    monkeypatch.setattr("agent.tts.synthesize", _fake_synthesize)
+
+    async def _fake_detect_barge_in(mic_chunks, barge_in_event, **_kw):
+        async def _drain() -> None:
+            async for _ in mic_chunks:
+                pass
+
+        drain_task = asyncio.create_task(_drain(), name="fake-detect-mic-drain")
+        if on_detect_entered is not None:
+            if callable(on_detect_entered):
+                on_detect_entered()
+            else:
+                on_detect_entered.set()
+        try:
+            await asyncio.Event().wait()  # block until cancelled
+        finally:
+            if not drain_task.done():
+                drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drain_task
+
+    monkeypatch.setattr("agent.stt.detect_barge_in", _fake_detect_barge_in)
+
+    return captured_messages
+
+
+async def test_voice_mode_ptt_press_during_speaking_fires_force_barge_in(monkeypatch, capsys):
+    """#108 C2 test 1: a PRESSED during SPEAKING while still holding
+    fires force barge-in, and the next turn captures WITHOUT a new
+    PRESSED (hold-to-talk resume_capture). Deterministic coordination:
+    turn 2's RELEASED only yields once turn 2's transcribe starts,
+    proving Phase 1 was skipped."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    speaking_entered = asyncio.Event()
+    turn2_transcribe_started = asyncio.Event()
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    # Wire _fake_detect_barge_in so it signals SPEAKING entry, then the
+    # ptt_script yields the triggering PRESSED. Turn 2's RELEASED
+    # waits until turn 2's transcribe starts — only possible if Phase 1
+    # was skipped via resume_capture.
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", speaking_entered),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("wait", turn2_transcribe_started),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1", "turn 2"],
+        on_detect_entered=speaking_entered,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()  # hold SPEAKING open until cancelled
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    # Wrap stt.transcribe (post-installer, so the _fake_transcribe is
+    # what we wrap) to signal when the SECOND call starts — proving
+    # resume_capture took the next turn straight into Phase 2 without
+    # a fresh Phase-1 PRESSED wait.
+    import agent.stt as _stt
+
+    inner_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _wrapping_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        if stt_calls["n"] == 2:
+            turn2_transcribe_started.set()
+        return await inner_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _wrapping_transcribe)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" in out
+    assert "[no speech]" not in out
+
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    assert (TurnState.SPEAKING, TurnState.BARGE_IN, "force") in edges
+
+    (bargein_payload,) = [
+        p for (f, t, _trig, p) in seen if f == TurnState.SPEAKING and t == TurnState.BARGE_IN
+    ]
+    assert isinstance(bargein_payload, BargeInEvent)
+    assert bargein_payload.source == "force"
+    assert stt_calls["n"] == 2, (
+        "turn 2 must transcribe without a fresh Phase-1 PRESSED (hold-to-talk)"
+    )
+
+
+async def test_voice_mode_ptt_tap_during_speaking_requires_fresh_pressed(monkeypatch, capsys):
+    """#108 C2 test 2: a tap (PRESSED immediately followed by RELEASED)
+    during SPEAKING fires force barge-in; the drain ends with held=False
+    so the next turn's Phase 1 waits for a fresh PRESSED."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    speaking_entered = asyncio.Event()
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", speaking_entered),
+            # tap during SPEAKING: press then release both land
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+        on_detect_entered=speaking_entered,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" in out
+    assert "[no speech]" not in out
+
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    assert (TurnState.SPEAKING, TurnState.BARGE_IN, "force") in edges
+    # After the tap, held=False, resume_capture False, so stt only ran once.
+
+
+async def test_voice_mode_several_pairs_during_speaking_no_cascade(monkeypatch, capsys):
+    """#108 C1 test 3a: several PRESSED/RELEASED pairs enqueued during
+    SPEAKING end with the key released. No ``[no speech]`` cascade; one
+    ``[barged in]``; Phase 1 waits normally for the next turn."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    speaking_entered = asyncio.Event()
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", speaking_entered),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+        on_detect_entered=speaking_entered,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert out.count("[barged in]") == 1
+    assert "[no speech]" not in out
+
+
+async def test_voice_mode_several_pairs_during_speaking_held_resumes(monkeypatch, capsys):
+    """#108 C2 test 3b: several PRESSED/RELEASED pairs during SPEAKING
+    ending in a held PRESSED → hold-to-talk resumes capture."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    speaking_entered = asyncio.Event()
+    turn2_ready_to_release = asyncio.Event()
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", speaking_entered),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("yield", ptt.PTTEvent.PRESSED),  # triggering force press
+            ("wait", turn2_ready_to_release),
+            ("yield", ptt.PTTEvent.RELEASED),  # turn 2's eventual release
+        ],
+        stt_results=["turn 1", "turn 2"],
+        on_detect_entered=speaking_entered,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    # Signal turn2_ready_to_release the moment the second transcribe starts.
+    import agent.stt as _stt
+
+    original_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _wrapping_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        if stt_calls["n"] == 2:
+            turn2_ready_to_release.set()
+        return await original_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _wrapping_transcribe)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert out.count("[barged in]") == 1
+    assert "[no speech]" not in out
+    assert stt_calls["n"] == 2, "second turn must transcribe without a fresh Phase-1 PRESSED"
+
+
+async def test_voice_mode_presses_during_thinking_fold_into_force_barge_in(monkeypatch, capsys):
+    """#108 C1/C2 test 4: a PRESSED+RELEASED pair enqueued during the
+    pre-audio THINKING window folds into the force-barge-in path at
+    SPEAKING entry (the press watcher dequeues the stale PRESSED and
+    fires ``source="force"``). The primary acceptance criterion is
+    that there is NO ``[no speech]`` cascade on later turns — the
+    C1 single per-turn drain clears the trailing RELEASED. The
+    THINKING press becoming an implicit cancel is covered in the
+    ADR-0005 amendment ("effectively an implicit THINKING-origin
+    cancel, folded into the force-barge-in path")."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    thinking_entered = asyncio.Event()
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            # Wait until stream_sentences starts (THINKING entry), then
+            # flood PTT events while the SPEAKING transition is still
+            # pending its first audio chunk.
+            ("wait", thinking_entered),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+    )
+
+    # Fire thinking_entered when stream_sentences is called (LLM start
+    # = THINKING entry).
+    import agent.loop as _loop
+
+    original_stream = _loop.stream_sentences
+
+    def _instrumented_stream(messages, system):
+        thinking_entered.set()
+        return original_stream(messages, system)
+
+    monkeypatch.setattr("agent.loop.stream_sentences", _instrumented_stream)
+
+    async def _playback_eats_chunks(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()  # keep SPEAKING open until cancelled
+
+    monkeypatch.setattr("agent.audio.playback", _playback_eats_chunks)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    # After the force barge-in fires on the queued THINKING-era PRESSED,
+    # the per-turn drain clears the trailing RELEASED (held=False at
+    # drain end → resume_capture=False). Phase 1 next sees the pump
+    # sentinel and returns 2.
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    # Primary acceptance criterion: no stale [no speech] cascade.
+    assert "[no speech]" not in out, "THINKING-era presses must not cascade as [no speech]"
+
+
+async def test_voice_mode_sigint_stopped_drains_without_resume(monkeypatch, capsys):
+    """#108 C1 test 5a: SIGINT-stopped path drains the queue; even if
+    stale presses are queued, resume_capture stays False."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("yield", ptt.PTTEvent.PRESSED),  # held at SIGINT time
+        ],
+        stt_results=["turn 1"],
+    )
+
+    # Fire CancelledError when Phase 5 starts.
+    import agent.loop as _loop
+
+    async def _raising_stream(_messages, _system):
+        raise asyncio.CancelledError
+        yield  # pragma: no cover — keeps generator shape
+
+    def _raising_factory(messages, system):
+        return _raising_stream(messages, system)
+
+    monkeypatch.setattr("agent.loop.stream_sentences", _raising_factory)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[stopped]" in out
+    assert "[no speech]" not in out
+    assert "[barged in]" not in out
+    # Confirm no second stt.transcribe call fired (resume_capture must
+    # remain False on SIGINT paths regardless of queue state).
+    # We only passed one stt_result; a second call would IndexError in
+    # _fake_transcribe. That's an implicit invariant check.
+    _ = _loop  # silence unused
+
+
+async def test_voice_mode_network_error_drains_without_resume(monkeypatch, capsys):
+    """#108 C1 test 5b: NetworkError path drains + no resume, no cascade."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    from agent.claude import NetworkError
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("yield", ptt.PTTEvent.PRESSED),  # held
+        ],
+        stt_results=["turn 1"],
+    )
+
+    async def _raising_stream(_messages, _system):
+        raise NetworkError("mocked drop")
+        yield  # pragma: no cover
+
+    def _raising_factory(messages, system):
+        return _raising_stream(messages, system)
+
+    monkeypatch.setattr("agent.loop.stream_sentences", _raising_factory)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[net]" in out
+    assert "[no speech]" not in out
+    assert "[barged in]" not in out
+
+
+async def test_voice_mode_flux_barge_in_never_resumes(monkeypatch, capsys):
+    """#108 C2 test 6: a Flux-side barge-in (``source="flux"``) never
+    triggers hold-to-talk resume, even if the key happens to be held
+    at the time. Only ``source="force"`` promotes resume_capture."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    speaking_entered = asyncio.Event()
+
+    async def _fire_flux_barge_in(event: asyncio.Event) -> None:
+        # Fire the shared event immediately once detect_barge_in enters.
+        event.set()
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    # Use the generic voice_pipeline_mocks (supports barge_in callback).
+    _install_voice_pipeline_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_result="turn 1",
+        sentences=("ok.",),
+        barge_in=_fire_flux_barge_in,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.sleep(0.1)
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    _ = speaking_entered  # not needed here
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" in out
+
+    # Flux edge fires with trigger/source "flux".
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    assert (TurnState.SPEAKING, TurnState.BARGE_IN, "flux") in edges
+    (bargein_payload,) = [
+        p for (f, t, _trig, p) in seen if f == TurnState.SPEAKING and t == TurnState.BARGE_IN
+    ]
+    assert isinstance(bargein_payload, BargeInEvent)
+    assert bargein_payload.source == "flux"
+
+
+async def test_voice_mode_drain_preserves_pump_sentinel(monkeypatch, capsys):
+    """#108 C1 test 7: when the PTT stream ends while events are still
+    queued, ``_drain_ptt_queue`` leaves the pump sentinel in the queue
+    so Phase 1 still observes it and ``run()`` returns 2."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    # Use scripted gen that exhausts naturally. The per-turn drain
+    # would run after the clean Phase 6 of turn 1; but by then the
+    # pump has already seen generator exhaust and enqueued None. The
+    # drain walks past any stale events, hits None, puts it back,
+    # returns. Next iteration Phase 1 dequeues None → return 2.
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            # extra stale events before exhaustion
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+    )
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2  # pump sentinel preserved; Phase 1 saw it
+    out = capsys.readouterr().out
+    # If the drain had swallowed the sentinel, voice_loop would hang
+    # instead of returning 2 — the asyncio.wait_for would raise
+    # TimeoutError. Reaching this assertion already proves the
+    # sentinel survived the drain.
+    assert "[no speech]" not in out
+
+
+async def test_voice_mode_legit_press_after_clean_turn_is_not_dropped(monkeypatch, capsys):
+    """#108 C1 test 8: a legit press enqueued AFTER the clean Phase-6
+    end is not dropped — the next turn consumes it normally. Paced
+    behind turn 1's per-turn drain so turn 2's events are fresh."""
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    turn1_drain_done = _signal_after_drain_n(monkeypatch, 1)
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", turn1_drain_done),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1", "turn 2"],
+    )
+
+    import agent.stt as _stt
+
+    inner_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _counting_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        return await inner_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _counting_transcribe)
+
+    from agent.loop import run
+
+    exit_code = await asyncio.wait_for(run(), timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" not in out
+    assert "[no speech]" not in out
+    assert stt_calls["n"] == 2, "both turns must run — the second turn's press was not dropped"
+
+
+async def test_debug_flag_sets_agent_logger_to_debug(monkeypatch):
+    """#108 C3: ``--debug`` configures the ``agent`` logger at DEBUG.
+    Without the flag, the ``agent`` logger stays unconfigured."""
+    import logging as _logging
+
+    # Without --debug: agent logger stays at whatever its current
+    # effective level is (unset by our code).
+    monkeypatch.setattr("sys.argv", ["python -m agent", "--text"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    monkeypatch.setattr("builtins.input", MagicMock(side_effect=KeyboardInterrupt))
+
+    agent_logger = _logging.getLogger("agent")
+    # Reset to the default for a clean read.
+    agent_logger.setLevel(_logging.NOTSET)
+
+    from agent.loop import run
+
+    await run()
+    assert agent_logger.level == _logging.NOTSET, (
+        "--debug absent: agent logger must stay unconfigured"
+    )
+
+    # With --debug: level becomes DEBUG.
+    monkeypatch.setattr(
+        "sys.argv",
+        ["python -m agent", "--debug", "--text"],
+    )
+    monkeypatch.setattr("builtins.input", MagicMock(side_effect=KeyboardInterrupt))
+    agent_logger.setLevel(_logging.NOTSET)
+
+    await run()
+    assert agent_logger.level == _logging.DEBUG, "--debug set: agent logger must be DEBUG"
+
+
+async def test_debug_flag_works_with_memory_dispatch(monkeypatch, capsys):
+    """#108 C3: ``--debug`` composes with the memory subcommand."""
+    import logging as _logging
+
+    monkeypatch.setattr("sys.argv", ["python -m agent", "--debug", "memory", "list"])
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    async def _fake_memory_cli(args):
+        return 0
+
+    monkeypatch.setattr("agent.loop.run_memory_cli", _fake_memory_cli)
+
+    agent_logger = _logging.getLogger("agent")
+    agent_logger.setLevel(_logging.NOTSET)
+
+    from agent.loop import run
+
+    rc = await run()
+    assert rc == 0
+    assert agent_logger.level == _logging.DEBUG
+
+
+async def test_drain_ptt_queue_tracks_held_state_and_preserves_sentinel():
+    """#108 C1 unit: ``_drain_ptt_queue`` tracks PRESSED/RELEASED
+    transitions, preserves the pump ``None`` sentinel, and short-
+    circuits on it."""
+    from agent.loop import _drain_ptt_queue
+
+    q: asyncio.Queue[ptt.PTTEvent | None] = asyncio.Queue()
+    for ev in (
+        ptt.PTTEvent.RELEASED,
+        ptt.PTTEvent.PRESSED,
+        ptt.PTTEvent.RELEASED,
+        ptt.PTTEvent.PRESSED,  # ends held
+    ):
+        q.put_nowait(ev)
+
+    assert _drain_ptt_queue(q, held=False) is True
+    assert q.empty()
+
+    # Ending RELEASED:
+    for ev in (
+        ptt.PTTEvent.PRESSED,
+        ptt.PTTEvent.RELEASED,
+    ):
+        q.put_nowait(ev)
+    assert _drain_ptt_queue(q, held=True) is False
+    assert q.empty()
+
+    # Sentinel preserved. In production the pump enqueues None LAST
+    # (after everything else has drained), so this mirrors that: a
+    # PRESSED followed by None, nothing after. The drain consumes
+    # PRESSED (held=True), sees None, puts None back and stops.
+    q.put_nowait(ptt.PTTEvent.PRESSED)
+    q.put_nowait(None)
+    result = _drain_ptt_queue(q, held=False)
+    assert result is True  # held after first PRESSED
+    remaining = []
+    while not q.empty():
+        remaining.append(q.get_nowait())
+    assert remaining == [None], f"only the pump sentinel must survive the drain; got {remaining!r}"

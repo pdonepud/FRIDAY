@@ -325,12 +325,106 @@ async def _watch_release(
     try:
         while True:
             event = await ptt_queue.get()
-            if event is None or event == ptt.PTTEvent.RELEASED:
+            if event is None:
+                # Pump sentinel: keep it in the queue so Phase 1's
+                # next ``ptt_queue.get()`` sees it and returns 2 per
+                # the fatal-triage table. ``_drain_ptt_queue`` has the
+                # same preserve-sentinel contract (#108 C1).
+                with contextlib.suppress(Exception):
+                    ptt_queue.put_nowait(None)
+                return
+            if event == ptt.PTTEvent.RELEASED:
                 return
             # Defensive: an unexpected PRESSED (orphaned pair, etc.)
             # while watching for RELEASED — ignore and keep listening.
     finally:
         ptt_release.set()
+
+
+async def _watch_press_during_speaking(
+    ptt_queue: asyncio.Queue[ptt.PTTEvent | None],
+    barge_in_event: asyncio.Event,
+    barge_in_source: list[str],
+) -> None:
+    """Fire a ``"force"`` barge-in on PRESSED seen during SPEAKING (#108 C2).
+
+    Lives as a sibling task alongside ``playback_task``,
+    ``detect_task``, and ``barge_in_waiter`` during the SPEAKING
+    phase. On the first ``PTTEvent.PRESSED`` it reads from
+    ``ptt_queue``, writes ``"force"`` into ``barge_in_source[0]`` then
+    sets ``barge_in_event`` — reusing the Flux-path signal so the
+    existing ``SPEAKING -> BARGE_IN`` race in ``voice_loop`` resolves
+    identically regardless of which trigger fired.
+
+    The source container is a one-slot mutable list (default
+    ``["flux"]``); ``voice_loop`` reads the slot when constructing the
+    ``BargeInEvent`` payload so the ADR-0005 Decision 3 metadata
+    distinguishes PTT-press from Flux-detected barge-in without a
+    second ``asyncio.Event`` allocation per turn.
+
+    Pump sentinel (``None``) is left in the queue — Phase 1's next
+    ``ptt_queue.get()`` returns 2 per the fatal-triage table. A
+    RELEASED observed before any PRESSED is defensively dropped
+    (orphan from a prior turn, or key-repeat edge after
+    ``_drain_ptt_queue``).
+
+    The caller cancels this coroutine when leaving SPEAKING via the
+    ``phase5_tasks`` drain (``agent/loop.py`` per-turn ``finally``).
+    """
+    while True:
+        event = await ptt_queue.get()
+        if event is None:
+            # Pump sentinel — keep it queued so Phase 1 returns 2.
+            with contextlib.suppress(Exception):
+                ptt_queue.put_nowait(None)
+            return
+        if event == ptt.PTTEvent.PRESSED:
+            barge_in_source[0] = "force"
+            barge_in_event.set()
+            return
+        # RELEASED without a prior PRESSED is defensive — drop + wait.
+
+
+def _drain_ptt_queue(
+    ptt_queue: asyncio.Queue[ptt.PTTEvent | None],
+    held: bool,
+) -> bool:
+    """Drain every pending event from ``ptt_queue`` and return final held state.
+
+    Walks the queue via ``get_nowait()``, tracking the PTT key's
+    logical state as it goes (PRESSED → held=True, RELEASED →
+    held=False). Returns the final held state so ``voice_loop`` can
+    decide whether to resume capture directly in the next iteration
+    (``resume_capture``) under #108 C2 hold-to-talk — a quick tap
+    leaves ``held=False`` so the next turn starts from Phase 1 as
+    usual, a sustained hold leaves ``held=True`` so the next turn
+    skips the Phase 1 PRESSED wait.
+
+    **Preserves the pump sentinel.** On ``None`` the sentinel is put
+    back and the walk stops, so Phase 1's next ``ptt_queue.get()``
+    still sees it and ``voice_loop`` still returns 2 per the
+    fatal-triage table (#108 C1). The returned ``held`` value is
+    whatever the walk had reached at sentinel time — immaterial on
+    the fatal path since the next iteration won't reach Phase 2.
+
+    Synchronous by design: ``get_nowait`` + ``put_nowait`` never
+    await, so this is safe to call from any ``finally`` without
+    affecting cancellation shape.
+    """
+    while True:
+        try:
+            event = ptt_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return held
+        if event is None:
+            # Preserve the pump sentinel for Phase 1 to observe.
+            with contextlib.suppress(Exception):
+                ptt_queue.put_nowait(None)
+            return held
+        if event == ptt.PTTEvent.PRESSED:
+            held = True
+        elif event == ptt.PTTEvent.RELEASED:
+            held = False
 
 
 def _init_session_state() -> ConversationBuffer:
@@ -591,42 +685,69 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
         _ptt_pump(ptt_iter, ptt_queue, pump_error),
         name="voice-loop-ptt-pump",
     )
+    # #108 C2 hold-to-talk: carries from the per-turn finally of a
+    # force-barge-in turn into the next iteration's Phase-1 skip.
+    # Only force barge-ins with the key still held at drain time set
+    # this to True; every other exit path (clean, flux barge-in,
+    # SIGINT-stopped, recoverable error) leaves it False.
+    resume_capture: bool = False
 
     try:
         while True:
+            # #108 C2: per-turn finally resets this; declared here so
+            # the finally always sees a bound name even if the inner
+            # try exits before the SPEAKING-barged_in branch runs.
+            _force_barge_in_this_turn: bool = False
             # --- Phase 1: idle wait for PRESSED --------------------
-            try:
-                while True:
-                    event = await ptt_queue.get()
-                    if event is None:
-                        # Pump sentinel: iterator exhausted or raised.
-                        # NOTE: #55 may want structured PTT-health
-                        # handling here; for now, PTT death is fatal
-                        # (A2 in #53 plan).
-                        if pump_error:
-                            e = pump_error[0]
-                            print(f"[ptt] {type(e).__name__}: {e}")
-                        else:
-                            print("[ptt] event stream ended at idle wait")
-                        return 2
-                    if event == ptt.PTTEvent.PRESSED:
-                        break
-                    # Orphan RELEASED at idle — defensive, keep listening.
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                # SIGINT at idle. On Python 3.11+, ``asyncio.run()``
-                # delivers SIGINT by cancelling the main task, so the
-                # Phase 1 ``await`` sees CancelledError, not KI. We
-                # treat both as clean idle exits. Mid-stream Phase 5
-                # cancellation (interrupt-the-response UX) is a
-                # different concern tracked under #55.
-                print(_GOODBYE)
-                return 0
-            except Exception as e:  # noqa: BLE001 — PTT death is fatal (A2)
-                # NOTE: #55 may introduce structured PTT-health handling
-                # (restart listener? exit?) — right now any PTT iterator
-                # exception is terminal to avoid tight error loops.
-                print(f"[ptt] {type(e).__name__}: {e}")
-                return 2
+            if resume_capture:
+                # #108 C2 hold-to-talk: the previous turn's force
+                # barge-in already observed a PRESSED, and the drain
+                # confirmed the key is still held. Skip the Phase-1
+                # wait entirely and fall through to spawn the per-turn
+                # ``_watch_release``; it will wait on the pumped queue
+                # for the (upcoming) RELEASED the user will eventually
+                # emit, and Phase-2 capture records whatever they say
+                # in the interim. First syllable may clip because
+                # ``audio.capture`` opens a fresh RawInputStream here
+                # (documented in ADR-0005 Negative Consequences).
+                resume_capture = False
+                _log.debug(
+                    "voice_loop: #108 hold-to-talk — resuming capture; "
+                    "key still held after force barge-in",
+                )
+            else:
+                try:
+                    while True:
+                        event = await ptt_queue.get()
+                        if event is None:
+                            # Pump sentinel: iterator exhausted or raised.
+                            # NOTE: #55 may want structured PTT-health
+                            # handling here; for now, PTT death is fatal
+                            # (A2 in #53 plan).
+                            if pump_error:
+                                e = pump_error[0]
+                                print(f"[ptt] {type(e).__name__}: {e}")
+                            else:
+                                print("[ptt] event stream ended at idle wait")
+                            return 2
+                        if event == ptt.PTTEvent.PRESSED:
+                            break
+                        # Orphan RELEASED at idle — defensive, keep listening.
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    # SIGINT at idle. On Python 3.11+, ``asyncio.run()``
+                    # delivers SIGINT by cancelling the main task, so the
+                    # Phase 1 ``await`` sees CancelledError, not KI. We
+                    # treat both as clean idle exits. Mid-stream Phase 5
+                    # cancellation (interrupt-the-response UX) is a
+                    # different concern tracked under #55.
+                    print(_GOODBYE)
+                    return 0
+                except Exception as e:  # noqa: BLE001 — PTT death is fatal (A2)
+                    # NOTE: #55 may introduce structured PTT-health handling
+                    # (restart listener? exit?) — right now any PTT iterator
+                    # exception is terminal to avoid tight error loops.
+                    print(f"[ptt] {type(e).__name__}: {e}")
+                    return 2
 
             # #72 commit 3: first PRESSED of the session takes the
             # machine out of IDLE. Later turns stay in LISTENING
@@ -720,8 +841,18 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 barge_in_mic = None
                 detect_task: asyncio.Task | None = None
                 barge_in_waiter: asyncio.Task | None = None
+                press_watcher_task: asyncio.Task | None = None
                 phase5_tasks: tuple[asyncio.Task, ...] = ()
                 first_chunk_waiter: asyncio.Task | None = None
+                # #108 C2: one-slot mutable source container. The
+                # Phase-5 press watcher writes "force" on a PTT PRESSED
+                # during SPEAKING before setting ``machine.barge_in_event``;
+                # the flux-path detector leaves the slot at its default
+                # "flux". voice_loop reads the slot at race resolution
+                # so the ``SPEAKING -> BARGE_IN`` transition and the
+                # ``BargeInEvent`` payload carry a trigger/source
+                # matching whichever sibling fired the shared event.
+                barge_in_source: list[str] = ["flux"]
                 # CR #92 F2: pre-declare so the inner finally can
                 # cancel+await it on a SIGINT (or any exception)
                 # during the pre-roll window — before it joins
@@ -833,7 +964,29 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                                 machine.barge_in_event.wait(),
                                 name="voice-loop-barge-in-waiter",
                             )
-                            phase5_tasks = (detect_task, playback_task, barge_in_waiter)
+                            # #108 C2: Phase-5 sibling task that races
+                            # against ``playback_task`` / ``barge_in_waiter``
+                            # and sets ``machine.barge_in_event`` on a
+                            # PTT PRESSED during SPEAKING. Reuses the
+                            # existing barge_in_event so the race
+                            # resolution below is identical regardless
+                            # of flux vs force; ``barge_in_source``
+                            # records which sibling fired for the
+                            # BargeInEvent payload.
+                            press_watcher_task = asyncio.create_task(
+                                _watch_press_during_speaking(
+                                    ptt_queue,
+                                    machine.barge_in_event,
+                                    barge_in_source,
+                                ),
+                                name="voice-loop-press-watcher",
+                            )
+                            phase5_tasks = (
+                                detect_task,
+                                playback_task,
+                                barge_in_waiter,
+                                press_watcher_task,
+                            )
                             done, _pending = await asyncio.wait(
                                 {playback_task, barge_in_waiter},
                                 return_when=asyncio.FIRST_COMPLETED,
@@ -842,15 +995,21 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                                 # Barge-in: fire SPEAKING -> BARGE_IN
                                 # with the BargeInEvent payload
                                 # observers need (metrics, transcript
-                                # store).
+                                # store). #108 C2 reads the source
+                                # slot the press watcher may have
+                                # written so trigger/source distinguish
+                                # PTT-press force from Flux-detected
+                                # voice barge-in.
                                 barged_in = True
+                                src = barge_in_source[0]
+                                _force_barge_in_this_turn = src == "force"
                                 transcript_store.last_elapsed_text = "".join(collect)
                                 machine.transition(
                                     TurnState.BARGE_IN,
-                                    trigger="flux",
+                                    trigger=src,
                                     payload=BargeInEvent(
                                         at=asyncio.get_running_loop().time(),
-                                        source="flux",
+                                        source=src,
                                         confidence=None,
                                     ),
                                 )
@@ -1088,6 +1247,25 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     watcher_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher_task
+                # #108 C1: single per-turn drain. One site covers
+                # every exit path — clean Phase 6, force barge-in,
+                # flux barge-in, SIGINT-stopped, no_reply, every
+                # recoverable error. Walks any events the pump
+                # enqueued during Phase 5 (THINKING + SPEAKING) and
+                # preserves the pump sentinel so Phase 1 still
+                # detects PTT death and returns 2. ``held=True`` is
+                # passed only on force barge-ins because the press
+                # watcher consumed the triggering PRESSED, so the
+                # walk starts mid-hold; every other path starts from
+                # released. #108 C2: ``resume_capture`` promotes to
+                # the next iteration only when the force path's walk
+                # ends with the key still held — Flux-path barge-ins
+                # and all other endings never resume capture.
+                held_after_drain = _drain_ptt_queue(
+                    ptt_queue,
+                    held=_force_barge_in_this_turn,
+                )
+                resume_capture = _force_barge_in_this_turn and held_after_drain
     finally:
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
@@ -1134,6 +1312,18 @@ async def run() -> int:
         action="store_true",
         help="Run the keyboard REPL instead of the voice pipeline.",
     )
+    # #108 C3: --debug enables DEBUG for FRIDAY's own ``agent.*``
+    # loggers only. Third-party noise (httpx / websockets / deepgram /
+    # anthropic) stays at whatever the defaults produce so the
+    # console remains useful. Without the flag, logging is left
+    # unconfigured (current behavior; no console output from any
+    # ``_log.debug``/``_log.warning`` call that doesn't go through
+    # ``basicConfig``).
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable DEBUG-level logging for FRIDAY's own loggers.",
+    )
     # #80: add the ``memory`` subcommand surface onto the existing
     # parser. ``required=False`` so ``python -m agent`` alone still
     # dispatches to the voice loop (``args.subcommand is None``) and
@@ -1143,6 +1333,17 @@ async def run() -> int:
     subparsers = parser.add_subparsers(dest="subcommand", required=False)
     build_memory_subparser(subparsers)
     args = parser.parse_args()
+
+    # #108 C3: configure logging BEFORE load_dotenv so nothing we
+    # import early inside ``load_dotenv`` is at the wrong level.
+    # basicConfig is a no-op if the root logger already has handlers,
+    # so a test harness that pre-configured logging keeps control.
+    if getattr(args, "debug", False):
+        logging.basicConfig(
+            level=logging.WARNING,
+            format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        )
+        logging.getLogger("agent").setLevel(logging.DEBUG)
 
     load_dotenv()
 
