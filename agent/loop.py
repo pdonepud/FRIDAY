@@ -379,8 +379,17 @@ async def _watch_press_during_speaking(
                 ptt_queue.put_nowait(None)
             return
         if event == ptt.PTTEvent.PRESSED:
-            barge_in_source[0] = "force"
-            barge_in_event.set()
+            # CR R2 F4: first trigger wins. If ``detect_barge_in``
+            # already set ``barge_in_event`` on this turn, leave the
+            # source slot alone — the voice_loop will read it as
+            # "flux" and the drain will run with ``held=False``, so
+            # a Flux barge-in cannot be relabeled "force" and cannot
+            # resume capture. Check-then-write has no ``await``
+            # between it and the ``set()`` below, so it is atomic
+            # under asyncio.
+            if not barge_in_event.is_set():
+                barge_in_source[0] = "force"
+                barge_in_event.set()
             return
         # RELEASED without a prior PRESSED is defensive — drop + wait.
 

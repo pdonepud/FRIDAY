@@ -3403,6 +3403,134 @@ async def test_voice_mode_flux_barge_in_never_resumes(monkeypatch, capsys):
     assert bargein_payload.source == "flux"
 
 
+async def test_watch_press_during_speaking_first_trigger_wins_flux():
+    """#108 CR R2 F4 unit: when ``barge_in_event`` is already set
+    (Flux won the race) and a PRESSED arrives, the press watcher
+    returns WITHOUT touching the source slot. Flux barge-ins must
+    not be relabeled ``"force"``."""
+    from agent.loop import _watch_press_during_speaking
+
+    q: asyncio.Queue[ptt.PTTEvent | None] = asyncio.Queue()
+    barge_in_event = asyncio.Event()
+    barge_in_event.set()  # Flux already fired
+    barge_in_source: list[str] = ["flux"]
+
+    q.put_nowait(ptt.PTTEvent.PRESSED)
+    await asyncio.wait_for(
+        _watch_press_during_speaking(q, barge_in_event, barge_in_source),
+        timeout=1.0,
+    )
+    assert barge_in_source[0] == "flux", (
+        f"a press after Flux barge-in must not relabel the source; saw {barge_in_source[0]!r}"
+    )
+    assert barge_in_event.is_set()
+    assert q.empty(), "the press is consumed either way (no second pass needed)"
+
+
+async def test_watch_press_during_speaking_event_unset_writes_force():
+    """#108 CR R2 F4 unit (normal path): when ``barge_in_event`` is
+    not yet set, a PRESSED writes ``"force"`` into the source and
+    sets the event."""
+    from agent.loop import _watch_press_during_speaking
+
+    q: asyncio.Queue[ptt.PTTEvent | None] = asyncio.Queue()
+    barge_in_event = asyncio.Event()
+    barge_in_source: list[str] = ["flux"]
+
+    q.put_nowait(ptt.PTTEvent.PRESSED)
+    await asyncio.wait_for(
+        _watch_press_during_speaking(q, barge_in_event, barge_in_source),
+        timeout=1.0,
+    )
+    assert barge_in_source[0] == "force"
+    assert barge_in_event.is_set()
+
+
+async def test_voice_mode_press_after_flux_barge_in_stays_flux(monkeypatch, capsys):
+    """#108 CR R2 F4 regression: Flux barge-in fires first, THEN a
+    PRESSED (key still held) arrives. The watcher must leave the
+    source as ``"flux"`` and must NOT resume capture — a press after
+    Flux neither relabels the trigger nor promotes hold-to-talk.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    flux_fired = asyncio.Event()
+
+    async def _fire_flux_barge_in(event: asyncio.Event) -> None:
+        # Flux wins the race: set the shared event, then unblock the
+        # ptt_script so it emits the PRESSED a moment later. The press
+        # watcher dequeues that PRESSED, sees ``is_set()`` already, and
+        # returns without touching the source slot.
+        event.set()
+        flux_fired.set()
+
+    _install_voice_pipeline_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", flux_fired),
+            # Key still held when the press lands.
+            ("yield", ptt.PTTEvent.PRESSED),
+        ],
+        stt_result="turn 1",
+        sentences=("ok.",),
+        barge_in=_fire_flux_barge_in,
+    )
+
+    async def _slow_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+        await asyncio.Event().wait()  # keep SPEAKING open until cancelled
+
+    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+
+    import agent.stt as _stt
+
+    inner_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _counting_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        return await inner_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _counting_transcribe)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" in out
+
+    # The SPEAKING → BARGE_IN edge fires with trigger/source "flux",
+    # not "force" — the late press did not relabel it.
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    assert (TurnState.SPEAKING, TurnState.BARGE_IN, "flux") in edges, (
+        f"Flux barge-in trigger must survive a late PRESSED; saw {edges!r}"
+    )
+    assert (TurnState.SPEAKING, TurnState.BARGE_IN, "force") not in edges
+    (bargein_payload,) = [
+        p for (f, t, _trig, p) in seen if f == TurnState.SPEAKING and t == TurnState.BARGE_IN
+    ]
+    assert isinstance(bargein_payload, BargeInEvent)
+    assert bargein_payload.source == "flux"
+    # No resume_capture → only turn 1 ever reached Phase 2.
+    assert stt_calls["n"] == 1, (
+        "press after Flux barge-in must not resume capture; "
+        f"stt.transcribe fired {stt_calls['n']} times"
+    )
+
+
 async def test_voice_mode_drain_preserves_pump_sentinel(monkeypatch, capsys):
     """#108 C1 test 7: when the PTT stream ends while events are still
     queued, ``_drain_ptt_queue`` leaves the pump sentinel in the queue
