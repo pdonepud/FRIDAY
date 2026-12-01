@@ -85,6 +85,10 @@ tested against the canonical set. Valid values:
 * ``"flux"`` — Flux-emitted event (StartOfTurn confirmation,
   EagerEndOfTurn, TurnResumed). SPEAKING→BARGE_IN fires with this
   trigger from the ``detect_barge_in`` path.
+* ``"force"`` — explicit application cancel. SPEAKING→BARGE_IN fires
+  with this trigger when the user presses the PTT key during
+  playback (#108); the key press is unambiguous, so the Flux-path
+  confirmation window does not apply.
 * ``"timeout"`` — timeout / disconnect
 """
 
@@ -115,8 +119,8 @@ class TurnState(Enum):
     BARGE_IN = "barge_in"
 
 
-Trigger = Literal["model", "manual", "loop", "vad", "flux", "timeout"]
-TRIGGERS: tuple[str, ...] = ("model", "manual", "loop", "vad", "flux", "timeout")
+Trigger = Literal["model", "manual", "loop", "vad", "flux", "force", "timeout"]
+TRIGGERS: tuple[str, ...] = ("model", "manual", "loop", "vad", "flux", "force", "timeout")
 
 Observer = Callable[[TurnState, TurnState, str, Any], None]
 

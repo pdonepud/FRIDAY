@@ -317,7 +317,13 @@ async def _release(
         raise
     except TimeoutError:
         elapsed_ms = int((loop.time() - start_t) * 1000)
-        _log.warning(
+        # #108: the grace almost always expires on short PTT turns —
+        # with EOT_THRESHOLD=0.7 Flux rarely clears the confidence bar
+        # inside 500 ms of trailing audio. ForceEndTurn as the liveness
+        # fallback is the designed path (ADR-0005 Decision 1), not a
+        # degraded condition, so DEBUG keeps the console quiet by
+        # default and the record is still visible under --debug.
+        _log.debug(
             "stt: PTT release grace expired after %dms, sending ForceEndTurn liveness fallback",
             elapsed_ms,
         )
@@ -760,7 +766,12 @@ async def _mic_pump(socket, mic_chunks: AsyncIterator[bytes]) -> None:
         raise STTError(f"mic source failed: {e!r}") from e
 
 
-async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmation_ms: int) -> None:
+async def _watch_for_barge_in(
+    socket,
+    barge_in_event: asyncio.Event,
+    confirmation_ms: int,
+    start_time: float | None = None,
+) -> None:
     """Watch Flux events for a confirmed ``StartOfTurn``.
 
     Protocol:
@@ -782,6 +793,12 @@ async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmatio
     * On ``Error`` events: translate to ``STTForceEndTurnUnsupported``
       / ``STTFatal`` the same way ``_receive`` does.
 
+    ``start_time`` is the ``loop.time()`` captured at
+    ``detect_barge_in`` entry. When set, the first observed
+    ``StartOfTurn`` and the confirmed barge-in fire a DEBUG timing
+    record carrying the elapsed ms since detector entry — invisible
+    by default, visible under ``python -m agent --debug`` (#108 C4).
+
     The caller cancels this coroutine when leaving SPEAKING. The
     final ``finally`` always cancels the pending ``confirm_timer``
     so no stale timer leaks past the detector's lifetime.
@@ -794,6 +811,7 @@ async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmatio
     ws = socket._websocket
     confirm_timer: asyncio.Task[None] | None = None
     confirmation_s = confirmation_ms / 1000
+    first_start_of_turn_logged = False
 
     try:
         async for raw in ws:
@@ -805,6 +823,17 @@ async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmatio
             if msg_type == "TurnInfo":
                 event = msg.get("event")
                 if event == "StartOfTurn":
+                    # #108 C4: one-shot elapsed-ms timing on the first
+                    # StartOfTurn we see. Latency from SPEAKING entry
+                    # to first speech observed — diagnoses the "voice
+                    # barge-in took ~15s" symptom.
+                    if start_time is not None and not first_start_of_turn_logged:
+                        elapsed_ms = int((asyncio.get_running_loop().time() - start_time) * 1000)
+                        _log.debug(
+                            "stt(barge-in): first StartOfTurn at %dms after detector start",
+                            elapsed_ms,
+                        )
+                        first_start_of_turn_logged = True
                     # (Re)arm the confirmation window. If a prior
                     # window is still open it's superseded — the
                     # new StartOfTurn is the fresh evidence to
@@ -831,7 +860,7 @@ async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmatio
                     transcript = msg.get("transcript", "") or ""
                     if not transcript:
                         continue  # heartbeat update — not evidence
-                    _confirm(confirm_timer, barge_in_event, event, msg)
+                    _confirm(confirm_timer, barge_in_event, event, msg, start_time)
                     return
                 if event in ("EagerEndOfTurn", "EndOfTurn", "TurnResumed"):
                     if event == "EndOfTurn":
@@ -850,7 +879,7 @@ async def _watch_for_barge_in(socket, barge_in_event: asyncio.Event, confirmatio
                                 "confirmation"
                             )
                             continue
-                    _confirm(confirm_timer, barge_in_event, event, msg)
+                    _confirm(confirm_timer, barge_in_event, event, msg, start_time)
                     return
 
                 # Other TurnInfo events: log and keep watching.
@@ -911,6 +940,7 @@ def _confirm(
     barge_in_event: asyncio.Event,
     event: str,
     msg: dict,
+    start_time: float | None = None,
 ) -> None:
     """Fire the barge-in signal and cancel the pending window timer."""
     confirm_timer.cancel()
@@ -919,6 +949,13 @@ def _confirm(
         event,
         msg.get("turn_index"),
     )
+    if start_time is not None:
+        # #108 C4: elapsed from detector entry to confirmed barge-in.
+        elapsed_ms = int((asyncio.get_running_loop().time() - start_time) * 1000)
+        _log.debug(
+            "stt(barge-in): barge-in confirmed at %dms after detector start",
+            elapsed_ms,
+        )
     barge_in_event.set()
 
 
@@ -965,6 +1002,12 @@ async def detect_barge_in(
     except Exception as e:
         raise STTError(f"failed to construct Deepgram client: {e!r}") from e
 
+    # #108 C4: timing anchor. Elapsed-ms records on first StartOfTurn
+    # and on confirmed barge-in travel to ``_watch_for_barge_in`` /
+    # ``_confirm`` so they share one anchor. Entire chain is DEBUG —
+    # invisible by default, visible under ``python -m agent --debug``.
+    start_time = asyncio.get_running_loop().time()
+
     try:
         connect_cm = client.listen.v2.connect(
             model=MODEL,
@@ -979,6 +1022,11 @@ async def detect_barge_in(
 
     try:
         async with connect_cm as socket:
+            connect_ms = int((asyncio.get_running_loop().time() - start_time) * 1000)
+            _log.debug(
+                "stt(barge-in): Flux connect took %dms",
+                connect_ms,
+            )
             # CR #86 F3: observe the pump as a sibling task via
             # asyncio.wait(FIRST_COMPLETED) rather than awaiting only
             # the watcher. Without this, a pump failure (OSError /
@@ -992,7 +1040,7 @@ async def detect_barge_in(
             # pump exception so it drives the exit.
             pump_task = asyncio.create_task(_mic_pump(socket, mic_chunks), name="stt-barge-in-pump")
             watcher_task = asyncio.create_task(
-                _watch_for_barge_in(socket, barge_in_event, confirmation_ms),
+                _watch_for_barge_in(socket, barge_in_event, confirmation_ms, start_time),
                 name="stt-barge-in-watcher",
             )
             try:

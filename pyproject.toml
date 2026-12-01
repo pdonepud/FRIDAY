@@ -27,6 +27,12 @@ dependencies = { file = "agent/requirements.txt" }
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Built-in pytest option: if any test exceeds this many seconds, pytest
+# dumps every thread's stack via ``faulthandler`` to the output before
+# the hang can burn CI budget. 120s is ~20x the voice-loop tests'
+# worst-case bounded runtime and still well under the overall job
+# budget. No workflow change, no new dependency.
+faulthandler_timeout = 120
 markers = [
     "no_fast_grace: opt out of tests/test_stt.py's PTT_RELEASE_GRACE_MS autouse override",
 ]
