@@ -49,7 +49,7 @@ Tools' shared per-instance resources (an `httpx.AsyncClient`, a cached OAuth tok
 
 **3. Round cap: at most 3 tool executions per user turn. The call made after the 3rd `tool_result` uses `tool_choice={"type": "none"}`. Parallel tool use is disabled on every tool-bearing call.**
 
-The seam counts tool executions. Every tool-bearing `messages.create` call sets `tool_choice={"type": "auto", "disable_parallel_tool_use": true}` so Claude emits at most one `tool_use` block per response. This makes the round-cap × result-cap arithmetic (3 × 2,000 = 6,000 tokens worst case) actually hold, and keeps `ToolStarted` / `ToolFinished` event ordering one-at-a-time so the state machine in Decision 7 only has to handle a single tool in flight at any moment.
+The seam counts tool executions. Every tool-bearing `messages.create` call sets `tool_choice={"type": "auto", "disable_parallel_tool_use": true}` so Claude emits at most one `tool_use` block per response. This makes the round-cap × result-cap arithmetic (3 × 2,000 = 6,000 tokens of `tool_result` content worst case) actually hold, and keeps `ToolStarted` / `ToolFinished` event ordering one-at-a-time so the state machine in Decision 7 only has to handle a single tool in flight at any moment.
 
 After the third `tool_result` is received, the next call switches `tool_choice` to `{"type": "none"}` — Claude is forced to answer in prose with whatever it already has, and no `tool_use` block can appear in that response. The cap is enforced inside the seam; there is no user-facing "we hit the limit" error. Callers see a normal `TurnEnd(stop_reason="end_turn")` with whatever text Claude produced on the forced-no-tools round.
 
@@ -59,7 +59,7 @@ The cap, the result cap, and the parallel-off setting are all `TODO(#NN-tuning)`
 
 Enforced by `ToolRegistry.dispatch` before returning `ToolResult` to the seam. Measured with the same tiktoken counter `agent/context.py` already uses (`_count_tokens`), so there is one encoder for the whole agent and one fallback shape. On overrun: truncate on a UTF-8-safe boundary and append `"\n\n[truncated]"`. The limit is a `TODO(#NN-tuning)` constant; 2000 is big enough for a full listing of this week's assignments or a page of headlines, small enough that three max-cap results on round 3 still leave room for the final response.
 
-**5. The 8,000-token budget governs pre-request assembly only. Tool definitions count as fixed cost. Within a turn, tool rounds can push a single request above the budget, bounded at roughly 8,000 + 6,000 input tokens on the final call.**
+**5. The 8,000-token budget governs pre-request assembly only. Tool definitions count as fixed cost. Within a turn, tool rounds can push a single request above the budget, bounded at roughly 8,000 + 6,500 input tokens on the final call.**
 
 ADR-0007's `_CONTEXT_BUDGET_TOKENS = 8000` does not move, but its scope is clarified. The budget governs **pre-request assembly** — the system prompt, memory section, buffer turns, and current user turn that `build_messages` produces — not the full `messages.create` payload once tool rounds grow the input within a single turn.
 
@@ -68,14 +68,20 @@ ADR-0007's `_CONTEXT_BUDGET_TOKENS = 8000` does not move, but its scope is clari
 Within a single user turn, tool rounds grow the request beyond the pre-assembly budget. Worst case:
 
 - Pre-request payload at the pruning target: ~6,400 tokens (8,000 − 20% safety margin).
-- Plus 3 × 2,000 = 6,000 tokens of accumulated `tool_use` + `tool_result` content (Decision 3 holds this arithmetic by keeping `disable_parallel_tool_use: true`).
-- Final call input: roughly 12,400 tokens, up to ~14,000 if the pre-assembly payload runs closer to the full 8,000 target.
+- Plus 3 × 2,000 = 6,000 tokens of `tool_result` content — the only line item the 2,000-token per-tool result cap bounds (Decision 4). Decision 3 keeps `disable_parallel_tool_use: true` so this arithmetic is truly ×3, not ×3-per-parallel-call.
+- Plus a few hundred additional tokens across the three rounds for the assistant's `tool_use` blocks (model-generated JSON input, typically tens of tokens each) and any acknowledgement text from the `## Tool etiquette` prompt (short by design). Neither is capped, but both are small — call it ~500 tokens as an honest rough upper bound across three rounds.
+- Final call input: roughly 12,900 tokens, up to ~14,500 if the pre-assembly payload runs closer to the full 8,000 target.
 
-That exceeds `_CONTEXT_BUDGET_TOKENS`, by design. 8,000 is FRIDAY's cost / latency *target* for the typical turn, not the model's context limit (claude-sonnet-4-6 is 200k, and up to 1M under the extended-context beta — orders of magnitude of headroom remain). Trading a ~50% larger request on tool-bearing turns for working tools is the right call.
+That exceeds `_CONTEXT_BUDGET_TOKENS`, by design. 8,000 is FRIDAY's cost / latency *target* for the typical turn, not the model's context limit. The worst-case total sits far below the configured model's context window; the model is referenced via `agent/models.py` (today's choice has orders of magnitude of headroom), and ADR-0002 governs any future swap. Trading a ~60% larger request on tool-bearing turns for working tools is the right call.
 
 The buffer never sees `tool_use` or `tool_result` blocks (Decision 8), so cross-turn budget pressure from tools is zero. Tool-round growth stays scoped to the single turn that produced it.
 
-If the ~1,000 tokens of baseline tool-schema overhead meaningfully squeezes the buffer in practice, or if the 8,000 + 6,000 worst case stops feeling acceptable in cost / latency terms, the response is to tune the schemas or tighten the result cap — not to raise `_CONTEXT_BUDGET_TOKENS`. Keeping the target where it is preserves the discipline ADR-0007 was written for. Drift beyond what the 20% safety margin absorbs at assembly time surfaces through `event=budget_estimate_drift` telemetry, unchanged.
+Two separate cost levers answer two separate problems — don't mix them:
+
+- **Pre-assembly drift.** If `event=budget_estimate_drift` starts firing because the tool schemas are tight against the 8,000 budget, the remedy is to tune the schemas themselves (they're the fixed-cost line item drift is measuring) or revisit the 20% safety margin. Shrinking the per-tool result cap cannot help — drift measures pre-request assembly only, and result content never counts against it.
+- **Within-turn growth.** If the 8,000 + ~6,500 within-turn worst case stops feeling acceptable in cost / latency terms, the remedy is to tighten the per-tool result cap (or the round cap). Schema tuning helps marginally here but the lever is the result cap.
+
+In neither case is raising `_CONTEXT_BUDGET_TOKENS` the right move. Keeping the target where it is preserves the discipline ADR-0007 was written for.
 
 **6. All tool rounds use `MODEL` from `agent/models.py`.**
 
@@ -139,8 +145,8 @@ Tools read keys from `os.environ` only. New required and optional env vars land 
 
 Two distinct steps, each doing one thing — stated explicitly so they don't read as contradictory:
 
-- **At registry build time** — `ToolRegistry.__init__` inspects each tool's declared required env-var names against `os.environ` *presence only*. A tool whose required vars are missing is **not registered**, and `[tools] <name> is disabled — missing <ENV_VAR>` prints once at startup. The registry only exposes tools whose keys are present; no key *value* is read at this step, and no client is constructed.
-- **On first `run()` call** — each tool reads the key value for the first time and constructs its own `httpx.AsyncClient` (or equivalent). Same lazy pattern as `_get_client` in `agent/claude.py`, so importing a tool module has no side effects and the test suite stays runnable without any live key. The client instance lives for the whole session and is closed by `registry.aclose()` in `run()`'s outermost `finally` (per Decision 7).
+- **At registry build time** — `ToolRegistry.__init__` inspects each tool's declared required env-var names and runs `not os.environ.get("<VAR>")` on each one, mirroring the existing startup checks at `agent/loop.py:1389` (`missing = [key for key in _VOICE_REQUIRED_KEYS if not os.environ.get(key)]`) and `agent/stt.py:724` (`if status is None and not os.environ.get("DEEPGRAM_API_KEY")`). That check treats both unset vars and empty-string vars as missing; it does not strip whitespace (so a value of `"   "` would count as present — same semantics as the two existing startup checks the ADR mirrors). A tool whose required vars fail the check is **not registered**, and `[tools] <name> is disabled — missing <ENV_VAR>` prints once at startup. The registry only exposes tools whose keys pass. The truthy check does read each value to test for emptiness, but no value is stored on the registry, logged, or passed anywhere at this step — no client is constructed.
+- **On first `run()` call** — each tool reads its key value again (or from a closure captured at registration) and constructs its own `httpx.AsyncClient` (or equivalent). Same lazy pattern as `_get_client` in `agent/claude.py`, so importing a tool module has no side effects and the test suite stays runnable without any live key. The client instance lives for the whole session and is closed by `registry.aclose()` in `run()`'s outermost `finally` (per Decision 7).
 
 Proposed env vars (final names land in each tool's PR):
 
@@ -179,7 +185,7 @@ AGENT.md is amended in the same PR as this ADR:
 - The thin-seam contract makes a future provider swap trivial on the LLM side (nothing in `agent/tools/` imports `agent/claude.py`); it also makes a future *framework* swap (LiteLLM, MCP) a seam-only concern, matching ADR-0002's trigger-condition discipline.
 - Tier 7's confirmation gate hooks onto `ToolSpec.requires_confirmation` without reshaping anything.
 - Memory, context assembly, and the memory CLI are unaffected. No migration of `session.json` or `memory.db` schema.
-- Within-turn growth across tool rounds is deterministically bounded (round cap × per-result cap = 6,000 tokens at most, with `disable_parallel_tool_use: true` keeping each round to one tool call). Worst-case per-request size on the final call is roughly 8,000 + 6,000 input tokens — above the pre-assembly budget by design. 8,000 is FRIDAY's cost / latency target, not the model's context limit. ADR-0007's pre-assembly budget stays stable; its scope is clarified in the amendment entry.
+- Within-turn growth across tool rounds is deterministically bounded on the result side (round cap × per-result cap = 6,000 tokens of `tool_result` content at most, with `disable_parallel_tool_use: true` keeping each round to one tool call). The assistant's `tool_use` blocks and the acknowledgement text each round add roughly a few hundred more tokens total — uncapped but small (~500 tokens as a rough upper bound across three rounds). Worst-case per-request size on the final call is roughly 8,000 + 6,500 input tokens — above the pre-assembly budget by design. 8,000 is FRIDAY's cost / latency target; the worst-case total sits far below the configured model's context window. ADR-0007's pre-assembly budget stays stable; its scope is clarified in the amendment entry.
 - Graceful degradation stays uniform with the rest of the agent: tool failures look like #55's audio/net/TTS failures from the loop's perspective.
 
 **Negative:**
@@ -192,7 +198,7 @@ AGENT.md is amended in the same PR as this ADR:
     - `httpx` becomes a direct dep (it is a transitive dep via `anthropic` today, but `agent/tools/` will import it directly). FRIDAY's practice is to pin every direct dependency, so a future `anthropic` bump cannot silently move the httpx version `agent/tools/` depends on.
     - `yfinance` is new entirely.
     - Mapbox is called via `httpx` with the Directions REST API — no Mapbox SDK pin needed.
-- The `.env.example` surface grows by four vars (Canvas token + base URL, Mapbox token, two location vars). README's Environment variables section needs a Tier-5 note in the Canvas / traffic PRs.
+- The `.env.example` surface grows by five vars: `CANVAS_API_TOKEN`, `CANVAS_BASE_URL`, `MAPBOX_TOKEN`, `FRIDAY_HOME_LOCATION`, `FRIDAY_CAMPUS_LOCATION`. README's Environment variables section needs a Tier-5 note in the Canvas / traffic PRs.
 
 **Neutral:**
 
@@ -250,7 +256,7 @@ Rejected per AGENT.md §Architecture direction — sub-agents are architecturall
 8. **Traffic tool** — Mapbox Directions with `driving-traffic` profile. `MAPBOX_TOKEN` + two location env vars in `.env.example`.
 9. **Manual Windows E2E for Tier 5** — the counterpart of the 2026-11-13 run that caught the recall and barge-in gaps. Covers tool call during voice turn, THINKING-origin cancel (via #113), round-cap hit (all three forced to reach round 3 with `tool_choice=none`), missing-key disable path, each tool against its real API.
 
-Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `ToolStarted` / `ToolFinished` events referencing registry types and calls `registry.dispatch` directly, so the two cannot land in parallel. Issue 4 (#113) can land anytime. Issue 5 depends on 2 + 3 + 4. Issues 6, 7, 8 each depend on 5 and can land in parallel once 5 is in. Issue 9 depends on 8.
+Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `ToolStarted` / `ToolFinished` events referencing registry types and calls `registry.dispatch` directly, so the two cannot land in parallel. Issue 4 (#113) can land anytime. Issue 5 depends on 2 + 3 + 4. Issue 6 (Canvas + `system_prompt.py` rewrite) depends on 5 and lands first among the tool PRs — the prompt rewrite that announces tools exist cannot ship until a tool is actually registered, which rules out shipping stocks or traffic before Canvas. Issues 7 (stocks) and 8 (traffic) depend on 6 and can land in parallel once Canvas is in. Issue 9 (E2E) depends on 6 + 7 + 8.
 
 **Tuning constants (all `TODO(#NN-tuning)`):**
 
