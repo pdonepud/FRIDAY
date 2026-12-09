@@ -9,6 +9,8 @@ credentials.json
 CLAUDE.md
 CASE_STUDY.md
 CLAUDE_SESSION_*.md
+# Regenerated locally by another agent (copy of CLAUDE.md); don't track
+/AGENTS.md
 
 # === Personal (not part of the project) ===
 workout.md
