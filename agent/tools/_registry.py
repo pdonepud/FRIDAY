@@ -182,9 +182,20 @@ def _cap_content(text: str) -> str:
     """Truncate ``text`` to :data:`_TOOL_RESULT_CAP_TOKENS` on a codepoint boundary.
 
     If ``text`` is already within the cap, returns it unchanged.
-    Otherwise binary-searches the longest ``text[:n]`` that keeps
-    ``_count_tokens(prefix) + _count_tokens(marker)`` within the cap,
-    and appends :data:`_TRUNCATION_MARKER`.
+    Otherwise binary-searches the longest ``text[:n]`` such that the
+    *full* ``text[:n] + marker`` string stays within
+    :data:`_TOOL_RESULT_CAP_TOKENS`, and appends
+    :data:`_TRUNCATION_MARKER`.
+
+    Why count the concatenation rather than ``prefix`` and ``marker``
+    separately: ``_count_tokens(a) + _count_tokens(b)`` is *not* equal
+    to ``_count_tokens(a + b)`` under either token counter — tiktoken
+    can merge characters across a boundary into a single BPE token,
+    and the char/4 fallback uses integer division so two counts can
+    together lose up to 6 tokens of headroom via floor rounding. The
+    first version of this function subtracted ``marker_cost`` from the
+    cap and searched on the prefix alone, which drifted over-cap in
+    the fallback case (CodeRabbit round 1 on PR #127).
 
     Python ``str`` slices by codepoint, so no partial multi-byte
     sequence can be produced — the "UTF-8-safe boundary" phrasing in
@@ -193,16 +204,15 @@ def _cap_content(text: str) -> str:
     """
     if _count_tokens(text) <= _TOOL_RESULT_CAP_TOKENS:
         return text
-    marker_cost = _count_tokens(_TRUNCATION_MARKER)
-    target = _TOOL_RESULT_CAP_TOKENS - marker_cost
-    if target <= 0:
-        # Pathological cap/marker combination (would only happen with a
-        # tuning change). Return just the marker.
+    if _count_tokens(_TRUNCATION_MARKER) > _TOOL_RESULT_CAP_TOKENS:
+        # Pathological cap/marker combination (would only happen with
+        # a tuning change). Even an empty prefix + marker exceeds the
+        # cap; return just the marker.
         return _TRUNCATION_MARKER
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if _count_tokens(text[:mid]) <= target:
+        if _count_tokens(text[:mid] + _TRUNCATION_MARKER) <= _TOOL_RESULT_CAP_TOKENS:
             lo = mid
         else:
             hi = mid - 1
@@ -346,7 +356,9 @@ class ToolRegistry:
             return _cap_result(
                 ToolResult(is_error=True, content=f"Tool crashed: {type(exc).__name__}")
             )
-        except Exception as exc:  # noqa: BLE001 — Decision 9: no tool crashes the agent
+        # Decision 9: no tool failure crashes the agent. Everything
+        # unhandled above maps to the crash row of the error table.
+        except Exception as exc:
             _log.exception("tool %s crashed", name)
             return _cap_result(
                 ToolResult(is_error=True, content=f"Tool crashed: {type(exc).__name__}")
@@ -369,7 +381,9 @@ class ToolRegistry:
                 continue
             try:
                 await close()
-            except Exception as exc:  # noqa: BLE001 — one close must not break others
+            # One tool's bad close must not block another's — swallow
+            # and log so every remaining aclose still runs.
+            except Exception as exc:
                 _log.warning("tool %s aclose failed: %s", name, exc)
 
 

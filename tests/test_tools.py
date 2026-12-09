@@ -434,6 +434,51 @@ async def test_success_result_over_cap_is_truncated_with_marker() -> None:
     reg = ToolRegistry([_make_tool(impl=impl)], env={})
     r = await reg.dispatch("fake", {})
     assert r.content.endswith(_TRUNCATION_MARKER)
+    # The *full* returned string — prefix plus marker — must fit the
+    # cap. Counting the concatenation (not prefix + marker separately)
+    # is the invariant round 1 of PR #127's review surfaced: naive
+    # subtraction of the marker cost from the cap can drift over by
+    # one token under the char/4 fallback counter.
+    assert _count_tokens(r.content) <= _TOOL_RESULT_CAP_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_truncation_under_fallback_counter_respects_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With tiktoken unavailable, :func:`agent.context._count_tokens`
+    falls back to ``max(1, len(text) // 4)``. Integer-division token
+    counts are not additive — the sum of two counts can under-estimate
+    the count of their concatenation by up to 6 tokens. The first-cut
+    binary search in :func:`_cap_content` subtracted the marker's
+    token cost from the cap and searched on the prefix alone, which
+    let the combined ``prefix + marker`` drift over-cap on exactly
+    the ``"x" * 10_000`` fixture CodeRabbit flagged in round 1 of
+    PR #127. Fixed by counting the concatenation directly; this test
+    locks the invariant in.
+    """
+    import agent.context as context_mod
+
+    # Force the fallback: _get_encoder() short-circuits to None when
+    # _encoder_available is False, which flips _count_tokens to
+    # len//4. Same seam agent/context tests use to exercise the
+    # fallback path.
+    monkeypatch.setattr(context_mod, "_encoder_available", False)
+    monkeypatch.setattr(context_mod, "_encoder", None)
+
+    # 10 000 chars under char/4 → 2500 tokens, comfortably over the
+    # 2000-token cap. Repeated-character input is deliberate here —
+    # it's the exact shape that exposed the off-by-one.
+    oversize = "x" * 10_000
+    assert _count_tokens(oversize) > _TOOL_RESULT_CAP_TOKENS
+
+    async def impl(_inp: Mapping[str, Any]) -> ToolResult:
+        return ToolResult(content=oversize)
+
+    reg = ToolRegistry([_make_tool(impl=impl)], env={})
+    r = await reg.dispatch("fake", {})
+    assert r.content.endswith(_TRUNCATION_MARKER)
+    # The full returned string — prefix plus marker — must fit the cap.
     assert _count_tokens(r.content) <= _TOOL_RESULT_CAP_TOKENS
 
 
