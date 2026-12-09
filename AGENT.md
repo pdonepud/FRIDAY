@@ -41,7 +41,18 @@ Concrete markers:
 - Adds small commentary when natural ("Bit of a busy day, then")
 - Never grovels, never over-apologizes, never adds filler
 
-## First three capabilities (Tier 2 tools)
+## Tool etiquette
+
+When FRIDAY needs a tool to answer, a brief acknowledgement feels
+natural before the call lands — "Let me check," "One sec," "Pulling
+that up now" — and nothing at all when the question is fast enough
+that filler would just be in the way. Once the result comes back,
+answer plainly; don't narrate the tool call itself. If the request
+needs something outside the current toolset (sending messages,
+placing trades, deleting files), acknowledge it and say it isn't
+wired up yet.
+
+## First three capabilities (Tier 5 tools)
 
 Ordered by how central they are to daily use:
 
@@ -56,7 +67,7 @@ Ordered by how central they are to daily use:
    time.
 
 Deferred to later tiers:
-- Assignment *reminders* — this is Tier 5 heartbeat work, not a Tier 2
+- Assignment *reminders* — this is Tier 6 heartbeat work, not a Tier 5
   tool. Runs Canvas lookup on a schedule and surfaces due-soon items.
 - Trade *execution* via Robinhood — huge safety surface area, deferred
   until baseline is rock-solid AND explicit safety-review sprint has
@@ -64,7 +75,7 @@ Deferred to later tiers:
 
 ## Architecture direction
 
-### Now (Tier 2 onward)
+### Now (Tier 5 onward)
 Direct tools on a single FRIDAY agent. The three tools above live in
 `agent/tools/` as self-contained functions, registered with the agent
 via a tool registry.
@@ -112,8 +123,8 @@ file. Never in source, never in commits, never in logs.
 | Tier | How I talk to FRIDAY |
 |------|----------------------|
 | 1 | Text in terminal (REPL) |
-| 2 | Text in terminal, now with working tools |
 | 3 | **Push-to-talk on Right Alt.** Text still works. |
+| 5 | Same input methods, now with working tools |
 | Later | Wake word / always-listening — deferred |
 
 Push-to-talk deliberately chosen over wake word for reliability:
@@ -147,10 +158,10 @@ Convenience features that reduce friction without weakening the gate:
   (e.g., "top up ElevenLabs API under $10 is auto-OK"). Never
   includes trades. Never includes anything irreversible.
 
-## Proactive behavior (Tier 5)
+## Proactive behavior (Tier 6)
 
 Yes, FRIDAY reaches out first — but quiet by default, per the design
-document's Tier 5 guidance:
+document's Tier 6 guidance:
 
 - Most scheduled checks produce nothing most of the time
 - A calm log accumulates notes I can glance at when I choose
@@ -162,7 +173,7 @@ document's Tier 5 guidance:
 
 ## Runtime location
 
-- Laptop-first for Tiers 1-5. Heartbeat beats only while laptop is
+- Laptop-first for Tiers 1-6. Heartbeat beats only while laptop is
   awake — acceptable for now.
 - Designed so the heartbeat *can* relocate to an always-on host later
   without rewriting the loop. Not something we solve today.
@@ -203,12 +214,16 @@ document:
 
 - **Tier 0** — This document. Interview + spec. (Done.)
 - **Tier 1** — Text-only conversation loop with streaming.
-- **Tier 2** — Tool registry + first three tools.
+- **Tier 2** — Professionalization: tests, CI, pre-commit, docs, ADR
+  scaffold.
 - **Tier 3** — Voice (Deepgram in, ElevenLabs out), push-to-talk.
+- **Tier 4a** — Barge-in: interrupt Lily mid-reply.
 - **Tier 4** — Long-term memory across restarts.
-- **Tier 5** — Heartbeat / proactive behavior.
-- **Tier 6** — Confirmation gate, config, audit, kill switch.
-- **Beyond** — Sub-agents, face (dashboard revival), always-on host,
+- **Tier 5** — Tool registry + first three tools (Canvas, stocks,
+  traffic).
+- **Tier 6** — Heartbeat / proactive behavior.
+- **Tier 7** — Confirmation gate, config, audit, kill switch.
+- **Beyond** — Sub-agents, face (rebuilt dashboard UI), always-on host,
   future-vision items.
 
 Each tier ends with a verification step. Don't start a tier until the
