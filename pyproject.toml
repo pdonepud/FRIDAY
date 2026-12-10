@@ -18,8 +18,13 @@ dev = [
     "pre-commit",
 ]
 
-[tool.setuptools]
-packages = ["agent"]
+[tool.setuptools.packages.find]
+# Discover agent and every subpackage under it (agent.tools, …) so a
+# non-editable build (`pip wheel .`) ships the full tree. The older
+# `packages = ["agent"]` form silently dropped agent.tools when the
+# scaffolding landed. Scoped to agent* so dormant HUD dirs (modules,
+# server, ui) and the tests tree stay out of the wheel.
+include = ["agent*"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = "agent/requirements.txt" }
