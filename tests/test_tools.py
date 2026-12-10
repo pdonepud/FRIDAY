@@ -148,6 +148,36 @@ def test_registry_rejects_duplicate_tool_names() -> None:
         ToolRegistry([_make_tool("x"), _make_tool("x")], env={})
 
 
+def test_registry_duplicate_check_fires_even_when_one_tool_is_disabled() -> None:
+    """A duplicate name must raise regardless of which side's env var
+    is set. CodeRabbit round 2 flagged that env filtering ran before
+    the dup check, so two tools with the same name silently
+    co-existed if one of them was disabled — and the construction
+    only raised once an operator later set the missing env var. The
+    check runs first now; this test locks that order in with one of
+    the two tools missing its env var.
+    """
+    tools = [
+        _make_tool("dup", required_env=("MAYBE_KEY",)),
+        _make_tool("dup"),
+    ]
+    with pytest.raises(ValueError, match="duplicate tool name: 'dup'"):
+        ToolRegistry(tools, env={})
+
+
+def test_registry_duplicate_check_is_env_independent() -> None:
+    """Same input as the test above but with the env var now set.
+    The ValueError must still fire — construction's outcome cannot
+    depend on which env vars happen to be present.
+    """
+    tools = [
+        _make_tool("dup", required_env=("MAYBE_KEY",)),
+        _make_tool("dup"),
+    ]
+    with pytest.raises(ValueError, match="duplicate tool name: 'dup'"):
+        ToolRegistry(tools, env={"MAYBE_KEY": "set"})
+
+
 def test_registry_registers_tool_when_env_present(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_KEY", "value")
     reg = ToolRegistry([_make_tool(required_env=("FAKE_KEY",))])

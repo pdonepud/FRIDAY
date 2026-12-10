@@ -235,13 +235,19 @@ def _cap_result(result: ToolResult) -> ToolResult:
 class ToolRegistry:
     """Holds the registered tools and owns dispatch.
 
-    Construction filters the input list by env-var presence per
-    ADR-0008 Decision 10: a tool whose ``required_env`` has any
-    unset-or-empty var is **not registered**, and
-    ``[tools] <name> is disabled — missing <VAR>`` prints once per
-    disabled tool (first missing var only). Duplicate tool names in
-    the input list raise :class:`ValueError` — a programming error,
-    not a user error.
+    Construction runs in two passes, in this order:
+
+    1. **Duplicate check over the full input list.** Two tools with
+       the same ``spec.name`` raise :class:`ValueError` naming the
+       duplicate — a programming error, not a user error. The check
+       runs before env-var filtering so the result does not depend on
+       which env vars happen to be set: if a duplicate exists, it
+       trips every time, not only once an env var is provided.
+    2. **Env-var filter.** A tool whose ``required_env`` has any
+       unset-or-empty var is **not registered**, and
+       ``[tools] <name> is disabled — missing <VAR>`` prints once
+       per disabled tool (first missing var only), per ADR-0008
+       Decision 10. :attr:`_by_name` holds only the enabled tools.
 
     The ``env`` parameter is injectable; omitted, it reads from
     :data:`os.environ`. Tests pass a plain dict or use
@@ -254,8 +260,21 @@ class ToolRegistry:
         env: Mapping[str, str] | None = None,
     ) -> None:
         env = os.environ if env is None else env
+        # Materialize so we can pass twice (dup check → env filter).
+        tool_list = list(tools)
+
+        # Pass 1: duplicate names across the full input, env-independent.
+        # Catches collisions even when one side would later be disabled.
+        seen: set[str] = set()
+        for tool in tool_list:
+            name = tool.spec.name
+            if name in seen:
+                raise ValueError(f"duplicate tool name: {name!r}")
+            seen.add(name)
+
+        # Pass 2: env-var filter. Only survivors go into _by_name.
         self._by_name: dict[str, Tool] = {}
-        for tool in tools:
+        for tool in tool_list:
             name = tool.spec.name
             missing = _first_missing_env(tool.spec.required_env, env)
             if missing is not None:
@@ -263,8 +282,6 @@ class ToolRegistry:
                 # named env var. Em-dash matches the ADR wording.
                 print(f"[tools] {name} is disabled — missing {missing}")
                 continue
-            if name in self._by_name:
-                raise ValueError(f"duplicate tool name: {name!r}")
             self._by_name[name] = tool
 
     def spec_for_claude(self) -> list[dict[str, Any]]:
