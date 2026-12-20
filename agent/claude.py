@@ -229,6 +229,35 @@ async def stream_turn(
     :func:`stream_tokens` and :func:`stream_sentences` are now thin
     wrappers over this generator.
 
+    ## Caller contract
+
+    * **Consumers must drain events promptly.** This is an async
+      generator: the seam advances only when the next event is
+      requested, the same back-pressure contract :func:`stream_tokens`
+      already uses for text deltas. A caller that pauses between
+      :class:`~agent.events.ToolStarted` and the next
+      ``__anext__`` delays the turn by exactly that pause — tool
+      dispatch itself does not start until after
+      :class:`~agent.events.ToolStarted` has been yielded *and* the
+      caller has asked for the next event. There is no background
+      task doing work behind the caller's back.
+    * **Closing or cancelling the generator aborts the turn.** The
+      standard async-generator shutdown paths — ``aclose()``, an
+      outer ``CancelledError``, or the consumer breaking out of its
+      ``async for`` so the GC closes the generator — tear down the
+      current round's ``async with client.messages.stream(...)``
+      immediately. If the cancel lands mid-``registry.dispatch``, the
+      pending :class:`agent.tools.ToolResult` is **discarded by
+      design** (ADR-0008 Decision 7): nothing stitches a partial
+      ``tool_result`` back to the model, no round is retried, no
+      state is recovered. The whole turn ends.
+    * **Notification-only events.** :class:`~agent.events.ToolStarted`
+      and :class:`~agent.events.ToolFinished` are strictly
+      informational — for logging, metrics, and the loop-wiring
+      SPEAKING → THINKING edge in #122. Callers cannot refuse,
+      redirect, or substitute a result; the seam owns dispatch end
+      to end.
+
     Args:
         messages: conversation so far, Anthropic message format. Not
             mutated.
