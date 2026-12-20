@@ -26,6 +26,10 @@ __all__ = [
     "BargeInEvent",
     "EndOfTurnEvent",
     "StartOfTurnEvent",
+    "TextDelta",
+    "ToolFinished",
+    "ToolStarted",
+    "TurnEnd",
 ]
 
 
@@ -97,3 +101,77 @@ class EndOfTurnEvent:
     trigger: Literal["manual", "model", "timeout"]
     transcript: str
     turn_index: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Seam events — Tier 5, ADR-0008 Decision 1 (yielded by
+# :func:`agent.claude.stream_turn`).
+#
+# Callers consume these as notifications only. ``ToolStarted`` /
+# ``ToolFinished`` bracket the seam's call into
+# :meth:`agent.tools.ToolRegistry.dispatch`; the ``ToolResult`` itself
+# never leaves the seam. ``TurnEnd`` is terminal; the caller stops
+# iterating. There is no two-way protocol (no ``asend``, no caller
+# back-pressure into the loop); see ADR-0008 Decision 1.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """A text chunk arriving on the Anthropic SSE stream.
+
+    One per Anthropic ``text_delta`` SSE event, forwarded verbatim
+    from the SDK's ``stream.text_stream`` iterator. Callers typically
+    accumulate these for the final assistant turn and simultaneously
+    feed them to a TTS layer (voice) or stdout (text REPL).
+    """
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolStarted:
+    """Emitted by the seam immediately before it awaits
+    :meth:`agent.tools.ToolRegistry.dispatch`. Notification only.
+
+    The seam dispatches the tool itself; the caller cannot refuse,
+    redirect, or substitute a result. Callers use the event for
+    logging / telemetry and (in #122) to fire the ADR-0008 Decision 7
+    SPEAKING → THINKING state-machine edge after the current round's
+    playback drains.
+    """
+
+    name: str
+
+
+@dataclass(frozen=True)
+class ToolFinished:
+    """Emitted by the seam immediately after
+    :meth:`agent.tools.ToolRegistry.dispatch` returns. Notification only.
+
+    ``is_error`` mirrors the :class:`agent.tools.ToolResult` field
+    returned by dispatch; the ``content`` stays inside the seam and
+    is stitched into the next round as a ``tool_result`` block per
+    the Anthropic tool-use shape.
+    """
+
+    name: str
+    is_error: bool
+
+
+@dataclass(frozen=True)
+class TurnEnd:
+    """Terminal event. Carries the API's actual ``stop_reason`` for
+    the final round of the turn.
+
+    Forwarded verbatim — the seam never relabels. In particular, a
+    turn that ended because the per-turn tool-round cap was reached
+    (and the forced ``tool_choice={"type": "none"}`` round answered
+    normally) carries whatever ``stop_reason`` that final round
+    returned, including ``max_tokens`` when the final response is
+    truncated. Non-``end_turn`` stop reasons are logged at WARNING
+    with the round number by the seam before emission here (see
+    ADR-0008 Decision 3).
+    """
+
+    stop_reason: str | None
