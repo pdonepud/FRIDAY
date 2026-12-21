@@ -241,16 +241,38 @@ async def stream_turn(
       :class:`~agent.events.ToolStarted` has been yielded *and* the
       caller has asked for the next event. There is no background
       task doing work behind the caller's back.
-    * **Closing or cancelling the generator aborts the turn.** The
-      standard async-generator shutdown paths — ``aclose()``, an
-      outer ``CancelledError``, or the consumer breaking out of its
-      ``async for`` so the GC closes the generator — tear down the
-      current round's ``async with client.messages.stream(...)``
-      immediately. If the cancel lands mid-``registry.dispatch``, the
-      pending :class:`agent.tools.ToolResult` is **discarded by
-      design** (ADR-0008 Decision 7): nothing stitches a partial
-      ``tool_result`` back to the model, no round is retried, no
-      state is recovered. The whole turn ends.
+    * **Early exit requires explicit close.** A bare ``break`` out
+      of ``async for event in stream_turn(...):`` does NOT tear the
+      turn down: the generator stays suspended with the current
+      round's ``async with client.messages.stream(...)`` still open,
+      and cleanup is deferred to garbage collection (which can run
+      on another event loop, after further tests, or not promptly
+      at all). Callers that stop early MUST close the generator
+      explicitly, either with ``contextlib.aclosing`` —
+
+      .. code-block:: python
+
+          async with contextlib.aclosing(
+              stream_turn(messages, system, registry)
+          ) as events:
+              async for event in events:
+                  if done:
+                      break
+
+      — or with a ``try/finally`` that awaits ``.aclose()`` on the
+      generator. Cancellation of the consuming task has the same
+      effect: it propagates into the generator, which unwinds the
+      current round's stream on the way out. Either path (explicit
+      ``aclose`` or an outer ``CancelledError``) **discards any
+      pending** :class:`agent.tools.ToolResult` **by design**
+      (ADR-0008 Decision 7): nothing stitches a partial ``tool_result``
+      back to the model, no round is retried, no state is recovered.
+      The whole turn ends.
+      :func:`stream_tokens` and :func:`stream_sentences` already
+      follow this discipline via a ``try/finally`` that awaits
+      ``turn.aclose()`` / ``tokens.aclose()`` around their inner
+      ``async for`` — so the voice- and text-loop call sites are
+      unchanged.
     * **Notification-only events.** :class:`~agent.events.ToolStarted`
       and :class:`~agent.events.ToolFinished` are strictly
       informational — for logging, metrics, and the loop-wiring

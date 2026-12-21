@@ -1426,3 +1426,60 @@ async def test_stream_tokens_still_sends_no_tools_kwargs(mock_claude_client):
     kwargs = mock_claude_client.messages.stream.call_args.kwargs
     assert "tools" not in kwargs
     assert "tool_choice" not in kwargs
+
+
+# --- Early-exit discipline (CodeRabbit round 2) -----------------------------
+
+
+async def test_stream_turn_early_exit_via_aclose_tears_down_current_round(
+    mock_claude_client,
+):
+    """Consumer stops early and calls ``.aclose()`` on the ``stream_turn``
+    generator: the current round's stream context ``__aexit__`` is
+    awaited, and no further ``messages.stream`` call is made. Guards
+    the round-2 docstring contract — ``break`` alone does not close;
+    an explicit ``aclose`` (or ``contextlib.aclosing``) does.
+    """
+    use_block = ToolUseBlock(type="tool_use", id="toolu_abc", name="echo", input={})
+    ctxs = _script_rounds(
+        mock_claude_client,
+        [
+            # Round 1: a text delta then a tool_use stop. If the
+            # consumer keeps iterating, dispatch runs and round 2
+            # fires. This test stops after the first TextDelta and
+            # closes — round 2 must NOT fire.
+            (["first"], "tool_use", [use_block]),
+            (["should-not-fire"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    gen = agent.claude.stream_turn([{"role": "user", "content": "q"}], "sys", registry=reg)
+    first = await gen.__anext__()
+    assert isinstance(first, TextDelta) and first.text == "first"
+    await gen.aclose()
+
+    # Only round 1's stream context was entered; its __aexit__ ran.
+    assert ctxs[0].__aexit__.called
+    # And round 2 was never requested, so its ctx was never entered.
+    assert not ctxs[1].__aenter__.called
+    assert mock_claude_client.messages.stream.call_count == 1
+
+
+async def test_stream_tokens_aclose_propagates_into_inner_stream_turn(
+    mock_claude_client,
+):
+    """Closing ``stream_tokens`` early must propagate to the inner
+    ``stream_turn`` and trigger the round's stream-context
+    ``__aexit__``. Guards the wrapper's ``try/finally await
+    turn.aclose()`` discipline so it never leaks to GC.
+    """
+    ctx = _mk_stream_ctx(_aiter(["one", "two", "three"]))
+    mock_claude_client.messages.stream.return_value = ctx
+
+    gen = agent.claude.stream_tokens([{"role": "user", "content": "q"}], "sys")
+    first = await gen.__anext__()
+    assert first == "one"
+    await gen.aclose()
+
+    assert ctx.__aexit__.called
