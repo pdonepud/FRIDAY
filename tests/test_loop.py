@@ -3718,6 +3718,140 @@ async def test_voice_mode_thinking_press_boundary_after_wait_returns(monkeypatch
     )
 
 
+async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, capsys):
+    """#113 (post-review fix A): on the empty-stream path (synth
+    produced no chunks so ``playback_task`` completes before any
+    first chunk), a press that lands in the same scheduling slice
+    must still take the THINKING-origin cancel path — NOT the
+    ``[no reply]`` branch that would silently consume the press and
+    leave ``_force_barge_in_this_turn`` False.
+
+    Deterministic shape: the synth yields nothing, so
+    ``playback_task`` becomes done naturally. A thin shim around
+    ``asyncio.wait`` detects the pre-roll call (via the
+    ``"voice-loop-barge-in-waiter-pre"`` task name), awaits the real
+    wait, and if the done set contains only ``playback_task``, fires
+    ``machine.barge_in_event.set()`` (writing ``"force"`` into the
+    source slot first) before returning — exactly the interleaving
+    that used to fall through to ``[no reply]``.
+
+    Assertions: exactly one BARGE_IN edge ``(THINKING, BARGE_IN,
+    "force")``, SPEAKING never entered, ``[barged in]`` printed
+    once, ``[no reply]`` NEVER printed, and hold-to-talk resumes
+    (turn 2 records without a fresh press — the held PRESSED
+    survives the per-turn drain as ``resume_capture=True``).
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+    machine_slot: list[TurnStateMachine] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+            machine_slot.append(self)
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    source_slot: list[list[str]] = []
+
+    import agent.loop as _loop
+
+    original_watch = _loop._watch_press_mid_turn
+
+    async def _recording_watch(queue, event, source):
+        source_slot.append(source)
+        await original_watch(queue, event, source)
+
+    monkeypatch.setattr("agent.loop._watch_press_mid_turn", _recording_watch)
+
+    original_wait = asyncio.wait
+
+    async def _empty_stream_wait(futures, *args, **kwargs):
+        names = {getattr(f, "get_name", lambda: "")() for f in futures}
+        done, pending = await original_wait(futures, *args, **kwargs)
+        if "voice-loop-barge-in-waiter-pre" in names:
+
+            def _by_name(target):
+                for f in futures:
+                    if getattr(f, "get_name", lambda: "")() == target:
+                        return f
+                return None
+
+            playback_task = _by_name("voice-loop-playback")
+            first_chunk = _by_name("voice-loop-first-chunk-waiter")
+            pre_waiter = _by_name("voice-loop-barge-in-waiter-pre")
+            if (
+                playback_task in done
+                and first_chunk not in done
+                and pre_waiter not in done
+                and machine_slot
+            ):
+                if source_slot:
+                    source_slot[0][0] = "force"
+                machine_slot[0].barge_in_event.set()
+        return (done, pending)
+
+    monkeypatch.setattr("asyncio.wait", _empty_stream_wait)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            # No RELEASED — holds through the cancel so hold-to-talk
+            # resume runs for turn 2.
+        ],
+        stt_results=["turn 1", "turn 2"],
+        sentences=("ok.",),
+        # Empty synth → playback_task runs through to natural
+        # completion without any first chunk.
+        synth_result=(),
+    )
+
+    # Count audible chunks to confirm the zero-audio guarantee on
+    # the empty-stream path too.
+    audible_chunks = {"n": 0}
+
+    async def _counting_playback(chunks, *_a, **_kw):
+        async for chunk in chunks:
+            if chunk:
+                audible_chunks["n"] += 1
+
+    monkeypatch.setattr("agent.audio.playback", _counting_playback)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert out.count("[barged in]") == 1, (
+        f"empty-stream press must fire the cancel path, not [no reply]; stdout was:\n{out!r}"
+    )
+    assert "[no reply]" not in out, (
+        f"press on empty-stream must not fall through to [no reply]; stdout was:\n{out!r}"
+    )
+
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    barge_in_edges = [(f, t, trig) for (f, t, trig) in edges if t == TurnState.BARGE_IN]
+    assert len(barge_in_edges) == 1, (
+        f"expected exactly one BARGE_IN transition on the empty-stream path; saw {barge_in_edges!r}"
+    )
+    assert barge_in_edges[0] == (TurnState.THINKING, TurnState.BARGE_IN, "force")
+    assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
+        f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
+    )
+    assert audible_chunks["n"] == 0, (
+        f"zero-audio guarantee holds on empty-stream too; observed {audible_chunks['n']} chunks"
+    )
+    # Hold-to-talk: no second script PRESSED, but turn 2's
+    # ``build_messages`` / ``stream_sentences`` must have been
+    # called via the resume_capture path. We piggy-back on the
+    # stt_results: if turn 2 didn't run, exit_code would still be
+    # 2 (pump dies). We confirm via the pump sentinel line.
+    assert "[ptt] event stream ended at idle wait" in out
+
+
 async def test_voice_mode_thinking_press_preserves_pump_sentinel(monkeypatch, capsys):
     """#113 (test 6): the pump-dead sentinel is preserved through a
     THINKING-origin cancel. When the PTT iterator exhausts mid-turn,
@@ -4583,4 +4717,74 @@ async def test_voice_mode_force_barge_in_with_dead_pump_does_not_resume(monkeypa
     assert stt_calls["n"] == 1, (
         "force barge-in with dead pump must not resume capture; "
         f"stt.transcribe fired {stt_calls['n']} times"
+    )
+
+
+async def test_cancel_and_reap_child_only_cancel_returns_false():
+    """#113 (post-review fix B): ``_cancel_and_reap`` must return
+    ``False`` when only the child task is cancelled — no cancel was
+    aimed at the parent — and the ``CancelledError`` from the child
+    must not propagate out of the helper.
+    """
+    from agent.loop import _cancel_and_reap
+
+    async def _inner():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            raise
+
+    child = asyncio.create_task(_inner(), name="cancel-reap-child-only")
+    # Yield so the child actually starts running on the loop.
+    await asyncio.sleep(0)
+
+    result = await _cancel_and_reap(child)
+
+    assert result is False, f"child-only cancel must return False; got {result!r}"
+    assert child.done(), "child must be reaped (done=True)"
+
+
+async def test_cancel_and_reap_parent_cancel_returns_true():
+    """#113 (post-review fix B): ``_cancel_and_reap`` must return
+    ``True`` when a cancel is aimed at the PARENT task while the
+    parent is awaiting the child inside the helper. The helper
+    detects this by comparing ``asyncio.current_task().cancelling()``
+    before and after, and the caller is expected to re-raise
+    ``CancelledError`` after the remaining cleanup has run.
+    """
+    from agent.loop import _cancel_and_reap
+
+    saw_result: list[bool] = []
+    parent_entered = asyncio.Event()
+
+    async def _inner():
+        await asyncio.sleep(10)
+
+    async def _parent():
+        child = asyncio.create_task(_inner(), name="cancel-reap-parent-cancel-child")
+        await asyncio.sleep(0)
+        parent_entered.set()
+        try:
+            result = await _cancel_and_reap(child)
+            saw_result.append(result)
+        except asyncio.CancelledError:
+            # The helper must NOT re-raise on parent cancel — it
+            # returns a flag so the caller can run remaining cleanup
+            # first. If we get here, the helper mis-implemented the
+            # pattern.
+            saw_result.append(None)  # type: ignore[arg-type]
+            raise
+
+    parent = asyncio.create_task(_parent(), name="cancel-reap-parent")
+    await parent_entered.wait()
+    # Fire a cancel at the parent while it is inside the helper's
+    # ``await child`` (which just scheduled the child's cancel and
+    # is about to await its termination).
+    await asyncio.sleep(0)
+    parent.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await parent
+
+    assert saw_result == [True], (
+        f"parent cancel during child reap must return True; tracker={saw_result!r}"
     )
