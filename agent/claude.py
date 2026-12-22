@@ -32,6 +32,7 @@ mandatory finalization flush at generator close, not by the
 boundary regex).
 """
 
+import contextlib
 import json
 import logging
 import re
@@ -241,14 +242,8 @@ async def stream_turn(
       :class:`~agent.events.ToolStarted` has been yielded *and* the
       caller has asked for the next event. There is no background
       task doing work behind the caller's back.
-    * **Early exit requires explicit close.** A bare ``break`` out
-      of ``async for event in stream_turn(...):`` does NOT tear the
-      turn down: the generator stays suspended with the current
-      round's ``async with client.messages.stream(...)`` still open,
-      and cleanup is deferred to garbage collection (which can run
-      on another event loop, after further tests, or not promptly
-      at all). Callers that stop early MUST close the generator
-      explicitly, either with ``contextlib.aclosing`` —
+    * **Always consume via ``contextlib.aclosing``.** The one rule.
+      Wrap every call like this —
 
       .. code-block:: python
 
@@ -256,23 +251,34 @@ async def stream_turn(
               stream_turn(messages, system, registry)
           ) as events:
               async for event in events:
-                  if done:
-                      break
+                  ...
 
-      — or with a ``try/finally`` that awaits ``.aclose()`` on the
-      generator. Cancellation of the consuming task has the same
-      effect: it propagates into the generator, which unwinds the
-      current round's stream on the way out. Either path (explicit
-      ``aclose`` or an outer ``CancelledError``) **discards any
+      — or an equivalent ``try/finally`` that awaits ``.aclose()``
+      on the generator in the ``finally`` block. The ``aclosing``
+      guard then owns tear-down on every exit path: normal
+      completion, ``break``, an exception raised by the consumer,
+      and :class:`asyncio.CancelledError` at any point — including
+      cancellation that lands while the consumer is awaiting its
+      own work (TTS, UI, a timer) rather than the next event.
+      Teardown closes the current round's
+      ``async with client.messages.stream(...)`` and **discards any
       pending** :class:`agent.tools.ToolResult` **by design**
-      (ADR-0008 Decision 7): nothing stitches a partial ``tool_result``
-      back to the model, no round is retried, no state is recovered.
-      The whole turn ends.
-      :func:`stream_tokens` and :func:`stream_sentences` already
-      follow this discipline via a ``try/finally`` that awaits
-      ``turn.aclose()`` / ``tokens.aclose()`` around their inner
-      ``async for`` — so the voice- and text-loop call sites are
-      unchanged.
+      (ADR-0008 Decision 7): nothing stitches a partial
+      ``tool_result`` back to the model, no round is retried, no
+      state is recovered. The whole turn ends.
+
+      Without this guard the generator can stay suspended with the
+      stream still open — a bare ``break`` never closes it, and a
+      cancellation that lands while the consumer is awaiting its
+      own work only reaches the generator if the consumer happens
+      to be inside ``__anext__`` at that instant; otherwise cleanup
+      is deferred to garbage collection, which can run on another
+      event loop or not promptly at all. No other automatic-cleanup
+      promise is made.
+
+      :func:`stream_tokens` and :func:`stream_sentences` consume
+      :func:`stream_turn` inside ``contextlib.aclosing`` themselves,
+      so the voice- and text-loop call sites remain unchanged.
     * **Notification-only events.** :class:`~agent.events.ToolStarted`
       and :class:`~agent.events.ToolFinished` are strictly
       informational — for logging, metrics, and the loop-wiring
@@ -445,22 +451,16 @@ async def stream_tokens(messages: list[dict], system: str) -> AsyncIterator[str]
         NetworkError: mid-stream ``httpx2.TransportError`` wrap.
         anthropic.APIError: other API-side failures.
     """
-    turn = stream_turn(messages, system, registry=None)
-    try:
-        async for event in turn:
+    # Follow the stream_turn caller contract: always consume inside
+    # contextlib.aclosing so tear-down is owned on every exit path
+    # (normal completion, break, exception, CancelledError — including
+    # cancellation that lands while the consumer awaits its own work).
+    async with contextlib.aclosing(stream_turn(messages, system, registry=None)) as events:
+        async for event in events:
             if isinstance(event, TextDelta):
                 yield event.text
             # ToolStarted/ToolFinished never fire with registry=None;
             # a stray TurnEnd is terminal and needs no caller action.
-    finally:
-        # Explicit aclose so a consumer break (caller `break`s out of
-        # the async for and awaits gen.aclose()) deterministically
-        # unwinds ``stream_turn``'s ``async with
-        # client.messages.stream()`` and triggers its ``__aexit__``
-        # synchronously, instead of leaving teardown to the event
-        # loop's shutdown hooks. Mirrors the pattern
-        # ``stream_sentences`` already uses over ``stream_tokens``.
-        await turn.aclose()
 
 
 async def _buffer_sentences(tokens: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -565,8 +565,11 @@ async def stream_sentences(messages: list[dict], system: str) -> AsyncIterator[s
         Sentence and clause chunks in order. Concatenating every
         chunk gives the complete reply text.
     """
-    tokens = stream_tokens(messages, system)
-    try:
+    # Follow the stream_turn caller contract: always consume inside
+    # contextlib.aclosing. The inner stream_tokens is itself an async
+    # generator wrapping stream_turn under aclosing, so a tear-down
+    # here chains cleanly through both layers down to the HTTP stream.
+    async with contextlib.aclosing(stream_tokens(messages, system)) as tokens:
         try:
             async for chunk in _buffer_sentences(tokens):
                 yield chunk
@@ -574,12 +577,10 @@ async def stream_sentences(messages: list[dict], system: str) -> AsyncIterator[s
             # #55 D4: mirror stream_tokens' translation here so a
             # drop that surfaces inside _buffer_sentences' iteration
             # (which drives tokens.__anext__) is caught at the seam.
-            # stream_tokens already wraps its own direct SSE
-            # iteration; this covers the case where the drop is
-            # observed by the sentence buffer's consumer side.
+            # stream_tokens / stream_turn already wrap their own
+            # direct SSE iteration; this covers the case where the
+            # drop is observed by the sentence buffer's consumer side.
             raise NetworkError(str(e)) from e
-    finally:
-        await tokens.aclose()
 
 
 @dataclass(frozen=True)

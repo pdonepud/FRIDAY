@@ -1483,3 +1483,63 @@ async def test_stream_tokens_aclose_propagates_into_inner_stream_turn(
     await gen.aclose()
 
     assert ctx.__aexit__.called
+
+
+async def test_stream_turn_aclosing_tears_down_when_consumer_awaits_own_work(
+    mock_claude_client,
+):
+    """CodeRabbit round 3: cancellation only unwinds the generator if
+    it lands while the consumer is awaiting ``__anext__``. If the
+    consumer is awaiting its own work (TTS, a timer, a UI event),
+    the generator stays suspended with the stream open — UNLESS the
+    consumer sits inside ``contextlib.aclosing``, in which case the
+    ``aclosing`` guard takes the ``CancelledError`` on the way out
+    and tears the generator down even though the cancel never
+    reached ``__anext__``.
+
+    This test models that: a scripted stream yields one TextDelta,
+    then the consumer waits on its own :class:`asyncio.Event` (not
+    the generator). The outer task is cancelled while the consumer
+    is parked on that event. After cancellation, the scripted
+    stream context's ``__aexit__`` must have been awaited.
+
+    Uses the ``asyncio.wait`` fail-fast helper, never
+    ``asyncio.wait_for(run())`` (decision #48).
+    """
+    import contextlib
+
+    ctx = _mk_stream_ctx(_aiter(["one", "two", "three"]))
+    mock_claude_client.messages.stream.return_value = ctx
+
+    consumer_parked = asyncio.Event()
+    consumer_own_work = asyncio.Event()  # never set; the task is cancelled
+
+    async def _run():
+        async with contextlib.aclosing(
+            agent.claude.stream_turn([{"role": "user", "content": "q"}], "sys", registry=None)
+        ) as events:
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    # Signal the outer task that we've received the
+                    # first event and are about to wait on OUR OWN
+                    # work — not on the generator's next event.
+                    consumer_parked.set()
+                    await consumer_own_work.wait()
+
+    task = asyncio.create_task(_run())
+    # Let the task run far enough to park on consumer_own_work.
+    await asyncio.wait_for(consumer_parked.wait(), timeout=2.0)
+    assert not ctx.__aexit__.called, (
+        "pre-condition: stream context is still open while consumer awaits own work"
+    )
+
+    task.cancel()
+    done, pending = await asyncio.wait({task}, timeout=2.0)
+    assert not pending, "consumer task did not tear down within the deadline"
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+
+    # aclosing took the CancelledError on the way out of its
+    # __aexit__ and closed stream_turn, which closed the inner
+    # async with client.messages.stream(...) — so ctx.__aexit__ ran.
+    assert ctx.__aexit__.called
