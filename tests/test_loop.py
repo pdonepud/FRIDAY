@@ -3736,10 +3736,18 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
     that used to fall through to ``[no reply]``.
 
     Assertions: exactly one BARGE_IN edge ``(THINKING, BARGE_IN,
-    "force")``, SPEAKING never entered, ``[barged in]`` printed
-    once, ``[no reply]`` NEVER printed, and hold-to-talk resumes
-    (turn 2 records without a fresh press — the held PRESSED
-    survives the per-turn drain as ``resume_capture=True``).
+    "force")``, SPEAKING never entered on turn 1, ``[barged in]``
+    printed once, ``[no reply]`` NEVER printed, and hold-to-talk
+    resumes — turn 2 records (``stt.transcribe`` called a second
+    time) without a fresh Phase-1 PRESSED. A ``_controlled_drain``
+    shim pins turn 1's drain to ``(held=True, pump_dead=False)`` so
+    the test asserts the ``resume_capture`` branch is reached: the
+    shim-fired ``barge_in_event`` only sets ``_force_barge_in_this_turn``
+    True, and without the drain shim a one-event PTT script would
+    leave ``pump_dead=True`` on the real drain, suppressing the
+    resume. Turn 2 uses a non-empty synth so SPEAKING runs cleanly
+    and the second iteration exits normally when turn 3's Phase-1
+    sees the pump sentinel.
     """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
@@ -3769,11 +3777,15 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
     monkeypatch.setattr("agent.loop._watch_press_mid_turn", _recording_watch)
 
     original_wait = asyncio.wait
+    shim_fired = {"n": 0}
 
     async def _empty_stream_wait(futures, *args, **kwargs):
         names = {getattr(f, "get_name", lambda: "")() for f in futures}
         done, pending = await original_wait(futures, *args, **kwargs)
-        if "voice-loop-barge-in-waiter-pre" in names:
+        # Only fire once — on turn 1's pre-roll wait. Turn 2 has a
+        # non-empty synth so first_chunk_waiter resolves naturally
+        # (the condition below would reject that shape anyway).
+        if "voice-loop-barge-in-waiter-pre" in names and shim_fired["n"] == 0:
 
             def _by_name(target):
                 for f in futures:
@@ -3793,6 +3805,7 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
                 if source_slot:
                     source_slot[0][0] = "force"
                 machine_slot[0].barge_in_event.set()
+                shim_fired["n"] += 1
         return (done, pending)
 
     monkeypatch.setattr("asyncio.wait", _empty_stream_wait)
@@ -3801,18 +3814,73 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
         monkeypatch,
         ptt_script=[
             ("yield", ptt.PTTEvent.PRESSED),
-            # No RELEASED — holds through the cancel so hold-to-talk
-            # resume runs for turn 2.
+            ("yield", ptt.PTTEvent.RELEASED),
         ],
         stt_results=["turn 1", "turn 2"],
         sentences=("ok.",),
-        # Empty synth → playback_task runs through to natural
-        # completion without any first chunk.
+        # Default (turn 1) synth is empty; the override below
+        # produces one audible chunk on turn 2 so SPEAKING runs
+        # cleanly and the test exits via turn 3's pump sentinel.
         synth_result=(),
     )
 
-    # Count audible chunks to confirm the zero-audio guarantee on
-    # the empty-stream path too.
+    # Per-turn varying synth: turn 1 stays empty (empty-stream race
+    # under test); turn 2 produces one audible chunk so SPEAKING
+    # runs cleanly and the loop advances past the resumed capture.
+    synth_calls = {"n": 0}
+
+    def _varying_synthesize(text_chunks):
+        synth_calls["n"] += 1
+
+        async def _passthrough():
+            async for _ in text_chunks:
+                pass
+            if synth_calls["n"] >= 2:
+                yield b"audible"
+
+        return _passthrough()
+
+    monkeypatch.setattr("agent.tts.synthesize", _varying_synthesize)
+
+    # Shim the per-turn drain so turn 1 reports ``(held=True,
+    # pump_dead=False)`` deterministically — exactly the state that
+    # promotes to ``resume_capture=True``. The shim-fired
+    # ``barge_in_event`` alone only sets ``_force_barge_in_this_turn``
+    # True; without this drain override the real queue state (one
+    # RELEASED + pump sentinel after the exhausted two-event script)
+    # would leave ``pump_dead=True`` and suppress the resume, which
+    # would hide whether this test exercises the resume path. Turn
+    # 2's drain uses the real result so the pump-dead sentinel
+    # cleanly ends the run.
+    import agent.loop as _loop
+
+    original_drain = _loop._drain_ptt_queue
+    drain_calls = {"n": 0}
+
+    def _controlled_drain(ptt_queue, held):
+        drain_calls["n"] += 1
+        real_result = original_drain(ptt_queue, held)
+        if drain_calls["n"] == 1:
+            return (True, False)
+        return real_result
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _controlled_drain)
+
+    # Count stt.transcribe calls — proves turn 2 records via the
+    # resume_capture path (no fresh Phase-1 PRESSED was delivered).
+    import agent.stt as _stt
+
+    inner_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _counting_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        return await inner_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _counting_transcribe)
+
+    # Count audible chunks — zero on turn 1's cancel (gate never
+    # opens); one on turn 2's normal SPEAKING path.
     audible_chunks = {"n": 0}
 
     async def _counting_playback(chunks, *_a, **_kw):
@@ -3838,17 +3906,30 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
         f"expected exactly one BARGE_IN transition on the empty-stream path; saw {barge_in_edges!r}"
     )
     assert barge_in_edges[0] == (TurnState.THINKING, TurnState.BARGE_IN, "force")
-    assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
-        f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
+    # SPEAKING is forbidden on turn 1 (cancel path); turn 2's
+    # normal path enters SPEAKING once. So exactly one SPEAKING
+    # entry across both turns, and never from THINKING on turn 1
+    # (where we transitioned directly to BARGE_IN).
+    speaking_entries = [(f, t, trig) for (f, t, trig) in edges if t == TurnState.SPEAKING]
+    assert len(speaking_entries) == 1, (
+        f"turn 1 cancel must skip SPEAKING; turn 2 enters it once. Saw {speaking_entries!r}"
     )
-    assert audible_chunks["n"] == 0, (
-        f"zero-audio guarantee holds on empty-stream too; observed {audible_chunks['n']} chunks"
+    # Hold-to-talk: turn 2's transcribe ran via resume_capture with
+    # no fresh Phase-1 PRESSED. ``_fake_transcribe`` would IndexError
+    # on the two-slot ``stt_results`` list if a third turn tried to
+    # transcribe, so this assertion is tight on both ends.
+    assert stt_calls["n"] == 2, (
+        "turn 2 must transcribe without a fresh Phase-1 PRESSED (hold-to-talk after "
+        f"a THINKING-origin cancel on the empty-stream path). Saw {stt_calls['n']} calls."
     )
-    # Hold-to-talk: no second script PRESSED, but turn 2's
-    # ``build_messages`` / ``stream_sentences`` must have been
-    # called via the resume_capture path. We piggy-back on the
-    # stt_results: if turn 2 didn't run, exit_code would still be
-    # 2 (pump dies). We confirm via the pump sentinel line.
+    # Zero-audio invariant on the cancel path: turn 1 produced no
+    # audible chunks (gate never opened). Turn 2's single audible
+    # chunk is the expected normal-path emission.
+    assert audible_chunks["n"] == 1, (
+        "turn 1 cancel yields zero audio; turn 2 normal path yields one. "
+        f"Saw {audible_chunks['n']}."
+    )
+    # Pump sentinel cleanly ends the run on turn 3's Phase 1.
     assert "[ptt] event stream ended at idle wait" in out
 
 
@@ -4787,4 +4868,83 @@ async def test_cancel_and_reap_parent_cancel_returns_true():
 
     assert saw_result == [True], (
         f"parent cancel during child reap must return True; tracker={saw_result!r}"
+    )
+
+
+async def test_voice_mode_parent_cancel_in_inner_finally_prints_stopped(monkeypatch, capsys):
+    """#113 (post-review fix B integration): the inner finally's
+    ``if parent_cancelled: raise asyncio.CancelledError`` path fires
+    when a parent cancel lands during one of the helper-tracked
+    cleanup sites. The outer ``except asyncio.CancelledError`` handler
+    then prints ``[stopped]`` and the loop continues to Phase 1,
+    where the pump sentinel ends the run with exit code 2.
+
+    The helper's child-task + current-task machinery is covered by
+    the unit tests above; this integration test exercises the voice
+    loop composition — the finally runs, sets ``parent_cancelled``,
+    and the surrounding error-recovery path handles the re-raised
+    ``CancelledError`` the same way a SIGINT at the same point would.
+
+    Patches ``_cancel_and_reap`` to return True on its first call so
+    we can observe the re-raise deterministically without racing an
+    external cancel against ``voice_loop``'s await — ``uncancel()``
+    then reports ``remaining == 0`` because no real cancel landed,
+    which drives the ``[stopped]`` branch.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    import agent.loop as _loop
+
+    original_reap = _loop._cancel_and_reap
+    reap_calls = {"n": 0}
+
+    async def _simulated_parent_cancel_reap(task):
+        reap_calls["n"] += 1
+        # Let the real reap finish the child; only override the
+        # return value on the first call so the inner finally's
+        # ``if parent_cancelled`` branch fires once.
+        real_result = await original_reap(task)
+        if reap_calls["n"] == 1:
+            return True
+        return real_result
+
+    monkeypatch.setattr("agent.loop._cancel_and_reap", _simulated_parent_cancel_reap)
+
+    # Empty synth so turn 1 takes the empty-stream path, where
+    # ``barge_in_waiter_pre`` is still live when the inner finally
+    # starts — exactly the helper-call site this test must exercise.
+    # The SPEAKING clean-end path cancels ``barge_in_waiter_pre``
+    # earlier so ``.done()`` short-circuits the helper call, which
+    # is why this test uses an empty stream instead.
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+        synth_result=(),
+    )
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2  # pump sentinel on turn 2's Phase 1
+    out = capsys.readouterr().out
+    # The re-raised ``CancelledError`` from the inner finally is
+    # caught by the Phase-5 ``except CancelledError`` and prints
+    # ``[stopped]`` — identical to the SIGINT recovery path.
+    assert "[stopped]" in out, (
+        f"inner-finally re-raise must surface as [stopped]; stdout was:\n{out!r}"
+    )
+    # ``[no reply]`` must NOT print: the inner finally's re-raise
+    # replaces the empty-stream outcome with the ``[stopped]``
+    # recovery path.
+    assert "[no reply]" not in out, (
+        f"parent-cancel re-raise must preempt [no reply]; stdout was:\n{out!r}"
+    )
+    # Fix B's "return True" fired on the first helper call —
+    # ``barge_in_waiter_pre`` cleanup on the empty-stream path.
+    assert reap_calls["n"] >= 1, (
+        f"helper must be called at least once during turn 1 cleanup; saw {reap_calls['n']}"
     )
