@@ -6,7 +6,7 @@
 
 ## Context
 
-Tier 5 is the first tier that gives FRIDAY actual capabilities beyond conversation and memory. AGENT.md §Architecture direction commits to "direct tools on a single FRIDAY agent" — tools live in `agent/tools/`, FRIDAY routes to them herself, sub-agent architecture is a post-baseline concern. AGENT.md §First three capabilities names the first three: Canvas assignment lookup, stock research (read-only, harvesting the dormant `modules/stocks.py` and `modules/news.py`), and traffic-aware departure time.
+Tier 5 is the first tier that gives FRIDAY actual capabilities beyond conversation and memory. AGENT.md §Architecture direction commits to "direct tools on a single FRIDAY agent" — tools live in `agent/tools/`, FRIDAY routes to them herself, sub-agent architecture is a post-baseline concern. AGENT.md §First three capabilities names the first three: Canvas assignment lookup, stock research (read-only, harvesting the dormant `modules/stocks.py` and `modules/news.py`), and a commute departure tool (Mapbox cycling or driving-traffic).
 
 The design question is not *whether* to add tools but *how* the pieces compose. The existing agent has four shapes that tools interact with:
 
@@ -107,7 +107,7 @@ The SPEAKING → THINKING edge exists *only* because tool rounds introduced the 
 
 Tool implementations must be `CancelledError`-safe end-to-end so the cancel path tears cleanly. Two rules, by tool kind:
 
-- **Native-async tools** (Canvas and Mapbox, which call REST APIs through `httpx.AsyncClient`): every outgoing HTTP call uses the async client and propagates `CancelledError` directly. **No `asyncio.wait_for` wrapping a sync call; no `shield()` over network I/O.** Per-tool `AsyncClient` instances live for the whole session and are closed only by `registry.aclose()` in `run()`'s outermost `finally`. Cancelling a tool cancels its in-flight request — httpx cleans up that one connection on its own; the client stays alive for the next call. `dispatch` does **not** close the client on cancel.
+- **Native-async tools** (Canvas and commute (Mapbox), which call REST APIs through `httpx.AsyncClient`): every outgoing HTTP call uses the async client and propagates `CancelledError` directly. **No `asyncio.wait_for` wrapping a sync call; no `shield()` over network I/O.** Per-tool `AsyncClient` instances live for the whole session and are closed only by `registry.aclose()` in `run()`'s outermost `finally`. Cancelling a tool cancels its in-flight request — httpx cleans up that one connection on its own; the client stays alive for the next call. `dispatch` does **not** close the client on cancel.
 - **Sync-library tools** (narrow, explicit exception: stocks uses `yfinance`, which has no async surface and blocks inside `requests`): every sync call runs off the event loop via `asyncio.to_thread`, and the per-call timeout applies to the awaited result via `asyncio.wait_for(asyncio.to_thread(fn, …), timeout_s)` — same pattern as `warm_encoder` in `agent/context.py`. Honest limitation: a Python thread cannot be killed from outside, so a `CancelledError` or timeout only stops FRIDAY from *waiting* on the call — the HTTP request itself keeps running in the background. Each sync-library tool configures a short network timeout on the yfinance / `requests` session, but that timeout applies **per request**, not to the whole yfinance method: a single yfinance call can emit several sequential requests (cookie / crumb bootstrap, retry sleeps, internal lock waits — e.g. `get_earnings_dates` does a POST then an internal `_get_ticker_tz(timeout=30)`), so the orphaned thread can outlive FRIDAY's cancel by more than one request-timeout cycle. FRIDAY has stopped waiting, so the user is not blocked — but this ADR does not time-bound the background work. To stop orphans piling up across repeated cancels (open-mic noise triggering repeated barge-ins while a tool is churning), each sync-library tool serializes itself so that **at most one worker thread is in flight per tool instance at a time, and the serialization permit is held until that worker thread actually finishes — independent of whether the caller has been cancelled or has timed out.** Callers waiting to acquire the permit still respect their own `timeout_s` and get the ordinary timeout error if the serialization deadline is reached; they do not block another caller once their own wait expires. A plain `async with lock: await wait_for(to_thread(...))` does *not* satisfy this requirement — the `async with` releases on caller cancellation while the worker thread keeps running, so repeated cancels can still pile up concurrent workers. One acceptable mechanism: acquire the permit, run the `to_thread` call as its own task that releases the permit in a done-callback, and have the caller await that task via `wait_for(shield(task), remaining)` so the caller's cancel does not propagate into the task that owns the permit. This `shield` is the deliberate sync-library exception to the native-async rule above; it protects the permit bookkeeping, not cancellable network I/O, so it does not contradict the "no `shield()` over network I/O" discipline. Exact code lands in issue 7. Dispatch does not and cannot force an earlier teardown of a running orphaned thread.
 - In either case: when a tool is cancelled mid-flight, the seam never sends its (nonexistent) `tool_result` — the whole turn is torn down. The mid-tool `CancelledError` test (see Implementation Notes, issue 2) applies to both paths: cancel returns promptly and leaks no `asyncio.Task`.
 
@@ -155,7 +155,8 @@ Proposed env vars (final names land in each tool's PR):
 - `CANVAS_API_TOKEN`, `CANVAS_BASE_URL` — Canvas access token + institution base URL. Base URL is explicit so the tool is not UCSC-specific at the code level.
 - (stocks: no new keys — yfinance is keyless end to end; see Decision 12).
 - `MAPBOX_TOKEN` — Mapbox Directions API token.
-- `FRIDAY_HOME_LOCATION`, `FRIDAY_CAMPUS_LOCATION` — "lat,lon" pairs for the traffic tool's default origin and destination. The tool is not Santa-Cruz-hardcoded; a future second user would just set different values.
+- `FRIDAY_COMMUTE_MODE` — optional, one of `"cycling"` or `"driving"` (whitespace-stripped and lowercased before validation; an empty value is treated as unset, matching Decision 10's "set and non-empty" rule). Unset means `cycling`. An invalid value logs a WARNING and the tool is not registered (fail-closed, same spirit as Decision 10's key-presence rule).
+- `FRIDAY_HOME_LOCATION`, `FRIDAY_CAMPUS_LOCATION` — "lat,lon" pairs for the commute tool's default origin and destination. The tool is not Santa-Cruz-hardcoded; a future second user would just set different values.
 
 **11. The system prompt follows the runtime registry. Tool claims appear only when the active `ToolRegistry` is non-empty at startup, and tool names are never hardcoded.**
 
@@ -166,11 +167,11 @@ Two sub-rules:
 
 The behavioral guidance appended when the registry is non-empty is sourced verbatim from AGENT.md's new `## Tool etiquette` section (Decision 13), extending the verbatim-mirroring discipline that already applies to the personality block.
 
-**12. First-tool order: Canvas → Stocks → Traffic.**
+**12. First-tool order: Canvas → Stocks → Commute.**
 
 - **Canvas** is the simplest external surface (one provider, one personal-access token, no HUD-era code to harvest), the most daily-useful ("what's due this week?" is the single query most likely to actually get hit during real use), and the cheapest for Preetam to set up. Shipping Canvas first stress-tests the architecture (seam loop, registry, context accounting, #113 cancel path) rather than fighting a harvest rewrite in parallel.
 - **Stock research** reuses the *shape* of `modules/stocks.py` + `modules/news.py` but is a fresh implementation under `agent/tools/`. News comes from `yfinance.Ticker.news` (keyless) — the pre-pivot `NEWSAPI_KEY` + `config.py` surface stays untouched. From `modules/news.py` only the title-normalization helpers (`_clean_for_speech`, the stopword set) are worth lifting; the NewsAPI HTTP code is not. **Sync-library wrap:** yfinance is synchronous — its HTTP session uses `requests` and blocks the caller — so **both** the quote fetch and the `Ticker.news` fetch run off the event loop via `asyncio.to_thread`, with the tool timeout applied to the awaited result through `asyncio.wait_for(asyncio.to_thread(fn, …), timeout_s)`. Same pattern as `warm_encoder` in `agent/context.py`. The tool configures a short network timeout (seconds, not minutes) on the yfinance / `requests` session, but that bounds each HTTP request, not the whole yfinance method — see Decision 7's sync-library discipline for the full treatment of orphan threads and the serialization lock that prevents them from piling up across repeated cancels. This ADR does not time-bound the background work when FRIDAY cancels.
-- **Traffic** (Mapbox Directions with the `driving-traffic` profile) is last because it carries the heaviest external-service setup (Mapbox signup, token management, two env-var-driven locations). It also benefits most from the architecture being proven first: the state-machine + cancel paths are rarely exercised on sub-second tools, and Mapbox calls can be slower.
+- **Commute** (Mapbox Directions with two profiles — `mapbox/cycling` for a cycling route with no live traffic, `mapbox/driving-traffic` for a driving route with live traffic — selected per-request from the optional `mode` enum, defaulting to `FRIDAY_COMMUTE_MODE`) is last because it carries the heaviest external-service setup (Mapbox signup, token management, two env-var-driven locations). It also benefits most from the architecture being proven first: the state-machine + cancel paths are rarely exercised on sub-second tools, and Mapbox calls can be slower on either profile. The tool result states which mode ran and whether the duration includes live traffic, so FRIDAY never implies traffic awareness on a cycling route.
 
 **13. Reconcile AGENT.md to the 7-tier plan, and add a `## Tool etiquette` section.**
 
@@ -200,7 +201,7 @@ AGENT.md is amended in the same PR as this ADR:
     - `httpx` becomes a direct dep. Verified facts: `anthropic==1.1.0` depends on `httpx2`, not `httpx`; `httpx` is currently installed transitively via `deepgram-sdk` and `elevenlabs` (both list `httpx` in their `Requires` metadata). `agent/tools/` will import `httpx` directly for Canvas and Mapbox — the standard async HTTP client for Python, with the standard `httpx.MockTransport` surface for tests. FRIDAY's practice is to pin every direct dependency, so a future bump of `deepgram-sdk` or `elevenlabs` cannot silently move the `httpx` version `agent/tools/` depends on. `httpx2` is not pulled into the tools path — it is Anthropic's own fork and stays scoped to the LLM seam.
     - `yfinance` is new entirely (used only in the stocks tool; see Decision 12's sync-library wrap).
     - Mapbox is called via `httpx` with the Directions REST API — no Mapbox SDK pin needed.
-- The `.env.example` surface grows by five vars: `CANVAS_API_TOKEN`, `CANVAS_BASE_URL`, `MAPBOX_TOKEN`, `FRIDAY_HOME_LOCATION`, `FRIDAY_CAMPUS_LOCATION`. README's Environment variables section needs a Tier-5 note in the Canvas / traffic PRs.
+- The `.env.example` surface grows by six vars: `CANVAS_API_TOKEN`, `CANVAS_BASE_URL`, `MAPBOX_TOKEN`, `FRIDAY_HOME_LOCATION`, `FRIDAY_CAMPUS_LOCATION`, `FRIDAY_COMMUTE_MODE`. README's Environment variables section needs a Tier-5 note in the Canvas / commute PRs.
 
 **Neutral:**
 
@@ -237,7 +238,7 @@ Rejected for v1. Adds surface area (new `Turn` encoding, memory-CLI must learn t
 
 ### E. Sub-agent architecture for Tier 5 (one specialist agent per tool domain)
 
-Build the Finance / Canvas / Traffic sub-agents AGENT.md describes as the post-baseline shape, and have FRIDAY-main delegate to them.
+Build the Finance / Canvas / Commute sub-agents AGENT.md describes as the post-baseline shape, and have FRIDAY-main delegate to them.
 
 Rejected per AGENT.md §Architecture direction — sub-agents are architecturally identical to a single agent with narrower scope, and building the hand-off protocol against a moving target (before the main agent's tool interface is stable) means tearing it down later. Ship direct tools first, revisit sub-agents post-baseline as AGENT.md already commits to.
 
@@ -255,10 +256,10 @@ Rejected per AGENT.md §Architecture direction — sub-agents are architecturall
 5. **Loop wiring + SPEAKING → THINKING edge** — `text_loop` + `voice_loop` consume `stream_turn` directly instead of the wrappers from (3). `voice_loop` fires SPEAKING → THINKING **after each round's playback drains** (per Decision 7, so the barge-in detector stays live while Lily is still audible) and THINKING → SPEAKING again on the next round's first-chunk marker. `agent/turn_state.py` gains the new legal edge. `build_messages` counts the active `ToolRegistry`'s serialized schemas as fixed cost **and** includes them in the final verification count, so `budget_estimate_drift` fires when tool schemas push assembly over budget. ADR-0007 amendment lands here in behavior; the ADR text update already landed in (1).
 6. **Canvas tool + `agent/system_prompt.py` rewrite** — first live tool, plus the prompt rewrite from Decision 11 (assembles the prompt from the active `ToolRegistry` at startup; verbatim-mirrors AGENT.md's `## Tool etiquette` section when the registry is non-empty, falls back to a truthful no-tools line when it's empty). New env vars added to `.env.example`. README gets the Tier-5 environment note. Dedicated tests: (a) empty-registry prompt contains no tool claims and keeps the no-tools fallback line; (b) one-tool-registry prompt contains the verbatim `## Tool etiquette` block and never names the tool explicitly.
 7. **Stock research tool** — yfinance quote + yfinance Ticker news. Harvest only title normalization from `modules/news.py`. No new keys. Pin the `yfinance` version in `agent/requirements.txt`; the investigation step fixes the exact methods used (quote + news fetchers) and confirms whether their internal request chains — cookie / crumb bootstrap, retry sleeps, lock waits — are bounded by the request-level network timeout from Decision 7. Any step that isn't bounded is documented as a known orphan-thread window in the stocks tool's docstring. Implement the Decision 7 sync-library serialization so the permit is held until the worker finishes; test that repeated cancels never run two workers at once.
-8. **Traffic tool** — Mapbox Directions with `driving-traffic` profile. `MAPBOX_TOKEN` + two location env vars in `.env.example`.
+8. **Commute tool** — Mapbox Directions with two profiles (`mapbox/cycling` and `mapbox/driving-traffic`), selected by `FRIDAY_COMMUTE_MODE` (whitespace-stripped and lowercased before validation; empty treated as unset; unset means cycling; invalid values log a WARNING and the tool is not registered). Tool input gains an optional `mode` enum that overrides the default for one request. Tool result states which mode ran and whether the duration includes live traffic. `MAPBOX_TOKEN` + two location env vars + `FRIDAY_COMMUTE_MODE` in `.env.example`. Per-mode departure-buffer tuning constants.
 9. **Manual Windows E2E for Tier 5** — the counterpart of the 2026-11-13 run that caught the recall and barge-in gaps. Covers tool call during voice turn, THINKING-origin cancel (via #113), round-cap hit (all three forced to reach round 3 with `tool_choice=none`), missing-key disable path, each tool against its real API.
 
-Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `ToolStarted` / `ToolFinished` events referencing registry types and calls `registry.dispatch` directly, so the two cannot land in parallel. Issue 4 (#113) can land anytime. Issue 5 depends on 2 + 3 + 4. Issue 6 (Canvas + `system_prompt.py` rewrite) depends on 5 and lands first among the tool PRs — the prompt rewrite that announces tools exist cannot ship until a tool is actually registered, which rules out shipping stocks or traffic before Canvas. Issues 7 (stocks) and 8 (traffic) depend on 6 and can land in parallel once Canvas is in. Issue 9 (E2E) depends on 6 + 7 + 8.
+Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `ToolStarted` / `ToolFinished` events referencing registry types and calls `registry.dispatch` directly, so the two cannot land in parallel. Issue 4 (#113) can land anytime. Issue 5 depends on 2 + 3 + 4. Issue 6 (Canvas + `system_prompt.py` rewrite) depends on 5 and lands first among the tool PRs — the prompt rewrite that announces tools exist cannot ship until a tool is actually registered, which rules out shipping stocks or commute before Canvas. Issues 7 (stocks) and 8 (commute) depend on 6 and can land in parallel once Canvas is in. Issue 9 (E2E) depends on 6 + 7 + 8.
 
 **Tuning constants (all `TODO(#NN-tuning)`):**
 
@@ -266,12 +267,18 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 - `_TOOL_RESULT_CAP_TOKENS = 2000` in the registry's dispatch wrapper.
 - Per-tool `timeout_s` on each `ToolSpec`.
 - Canvas: lookback / lookahead window on the "upcoming" query.
-- Mapbox: how early to recommend departure (buffer minutes).
+- Mapbox: per-mode departure buffer minutes (cycling vs driving).
 
 **Dependency pins (land with issue 2 or the first tool that needs them):**
 
 - `httpx` becomes a direct pinned line in `agent/requirements.txt`. Verified: `anthropic==1.1.0` depends on `httpx2`, not `httpx`; `httpx` is already present transitively via `deepgram-sdk` and `elevenlabs`. The direct pin is a project-level commitment so a future bump of either of those SDKs does not silently move the version `agent/tools/` depends on. `httpx2` stays scoped to the LLM seam and is not used by any tool.
 - `yfinance` is a new pinned line in `agent/requirements.txt`, added with issue 7.
+
+## Amendments
+
+**2026-12-20 — Commute mode (traffic → commute; cycling default) via #125:** the Tier 5 "traffic-aware departure" tool from §Context, Decision 10, Decision 12, Alternatives E, and Implementation Notes becomes a commute tool with two Mapbox Directions profiles — `mapbox/cycling` (no live traffic) and `mapbox/driving-traffic` (live traffic). A new optional `FRIDAY_COMMUTE_MODE` env var in `{cycling, driving}` picks the default; the value is whitespace-stripped and lowercased before validation, an empty value is treated as unset (matching Decision 10's "set and non-empty" rule), and unset means cycling. An invalid value logs a WARNING and the tool is not registered, matching Decision 10's fail-closed posture for missing keys. The tool input gains an optional `mode` enum that overrides the default for one request. The tool result states which mode ran and whether the duration includes live traffic, so FRIDAY never implies traffic awareness on a cycling route. The `.env.example` surface in §Consequences grows from five vars to six by adding `FRIDAY_COMMUTE_MODE`; the file in §Decision 12 is `agent/tools/commute.py` (nothing has shipped for #125). A per-mode departure-buffer tuning constant is added. The body above is edited where the old text would now be wrong.
+
+Out of scope for this amendment: changing the commute default by voice (Tier 7 settings store), weather awareness on the route (future tool), and departure reminders (Tier 6 heartbeat).
 
 ## Open Questions (Not Blocking)
 
@@ -284,7 +291,7 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 ## References
 
 - AGENT.md §Architecture direction — "direct tools on a single FRIDAY agent" and the deferred sub-agent architecture.
-- AGENT.md §First three capabilities — Canvas / stock research / traffic ordering and read-only posture.
+- AGENT.md §First three capabilities — Canvas / stock research / commute ordering and read-only posture.
 - AGENT.md §Confirmation gate — the shape Tier 7 will plug into `ToolSpec.requires_confirmation`.
 - `agent/claude.py` — the LLM seam this ADR extends.
 - `agent/context.py` — token counter + fixed-cost accounting this ADR extends (ADR-0007 amendment).
@@ -296,6 +303,6 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 - ADR-0007 — Context assembly and token budget (amended: tool-schema fixed cost; pre-assembly budget scope; drift remedy clarified; oversized-user-turn behavior carried through).
 - Anthropic tool use reference: <https://docs.anthropic.com/en/docs/build-with-claude/tool-use>
 - Anthropic `tool_choice` reference: <https://docs.anthropic.com/en/docs/build-with-claude/tool-use/implement-tool-use#forcing-tool-use>
-- Mapbox Directions API (driving-traffic profile): <https://docs.mapbox.com/api/navigation/directions/>
+- Mapbox Directions API (cycling and driving-traffic profiles): <https://docs.mapbox.com/api/navigation/directions/>
 - `yfinance` package: <https://pypi.org/project/yfinance/>
 - Issues #113 (THINKING-origin cancel), #118 (this ADR).

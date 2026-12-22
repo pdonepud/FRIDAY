@@ -62,9 +62,10 @@ Ordered by how central they are to daily use:
    current quote, recent news, basic context. Reuses existing
    `modules/stocks.py` and `modules/news.py`. Read-only — no trade
    execution.
-3. **Traffic-aware departure time** — "When should I leave for
-   campus?" checks current traffic conditions and gives a departure
-   time.
+3. **Commute departure time** — "When should I leave for
+   campus?" uses Mapbox Directions — cycling by default (no live
+   traffic), driving-traffic when I set it — and gives a
+   departure time.
 
 Deferred to later tiers:
 - Assignment *reminders* — this is Tier 6 heartbeat work, not a Tier 5
@@ -90,7 +91,7 @@ FRIDAY-main. Planned split:
   tools.
 - **Canvas sub-agent** — assignment lookup, deadline tracking, course
   info.
-- **Traffic sub-agent** — departure planning, route lookups.
+- **Commute sub-agent** — departure planning, route lookups (cycling / driving).
 - **FRIDAY-main** — conversation, personality, delegation, memory.
 
 **Why not sub-agents on day one:** sub-agents are architecturally
@@ -220,7 +221,7 @@ document:
 - **Tier 4a** — Barge-in: interrupt Lily mid-reply.
 - **Tier 4** — Long-term memory across restarts.
 - **Tier 5** — Tool registry + first three tools (Canvas, stocks,
-  traffic).
+  commute).
 - **Tier 6** — Heartbeat / proactive behavior.
 - **Tier 7** — Confirmation gate, config, audit, kill switch.
 - **Beyond** — Sub-agents, face (rebuilt dashboard UI), always-on host,
