@@ -1006,21 +1006,26 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                             if not playback_task.done():
                                 playback_task.cancel()
                         elif first_chunk_waiter in pre_done:
-                            # #113: BOUNDARY RACE. ``asyncio.wait``
-                            # may return with first_chunk_waiter done
-                            # while a PRESSED that's about to fire
-                            # sits one scheduling slice away. Any
-                            # await between here and
-                            # ``machine.transition(SPEAKING, ...)``
-                            # would let the press watcher set
-                            # ``barge_in_event``, which the SPEAKING
-                            # transition would then wipe in
-                            # ``turn_state.py:211``. Re-check
-                            # ``is_set()`` synchronously (no await
+                            # #113: BOUNDARY RACE (reachable, not
+                            # defensive). The press watcher's
+                            # ``barge_in_event.set()`` can run after
+                            # first_chunk_waiter becomes done but
+                            # before ``asyncio.wait`` resumes
+                            # ``voice_loop`` at the ``await`` on the
+                            # line above — ``asyncio.wait``'s own
+                            # internal awaits are scheduling points
+                            # the press watcher can land on. When
+                            # that happens we get ``pre_done ==
+                            # {first_chunk_waiter}`` with
+                            # ``barge_in_event`` already set; without
+                            # this check the SPEAKING transition
+                            # would then clear the event in
+                            # ``turn_state.py:211`` and the press
+                            # would be silently lost. Re-check
+                            # ``is_set()`` synchronously — no ``await``
                             # between this check and the transition
-                            # that follows OR the THINKING-origin
-                            # cancel branch below); if set, take the
-                            # cancel path instead.
+                            # below OR the THINKING-origin cancel
+                            # branch; if set, take the cancel path.
                             if machine.barge_in_event.is_set():
                                 barged_in = True
                                 src = barge_in_source[0]

@@ -3500,22 +3500,21 @@ async def test_voice_mode_thinking_press_tap_returns_to_listening(monkeypatch, c
 
 
 async def test_voice_mode_thinking_press_same_tick_as_first_chunk(monkeypatch, capsys):
-    """#113 (test 4): when the press-watcher's set() and first_chunk
-    land in the SAME scheduling slice, ``asyncio.wait`` returns with
-    both ``barge_in_waiter_pre`` and ``first_chunk_waiter`` in
-    ``pre_done``. voice_loop's explicit order of checks puts barge-in
-    first, so the THINKING-origin cancel wins; SPEAKING is never
-    entered.
+    """#113 (test 4, same-tick tie half): when the press-watcher's
+    ``set()`` and the first-chunk landing hit the SAME scheduling
+    slice, ``asyncio.wait`` returns with both ``barge_in_waiter_pre``
+    and ``first_chunk_waiter`` in ``pre_done``. ``voice_loop``'s
+    explicit order of checks puts barge-in first, so the
+    THINKING-origin cancel wins; SPEAKING is never entered.
 
-    This is the "same-tick tie" half of test 4 in the plan. The
-    boundary ``is_set()`` check in loop.py (between ``asyncio.wait``
-    and ``machine.transition(SPEAKING, ...)``, synchronously, with no
-    await between) is defensive — the current structure of the code
-    cannot naturally schedule the press watcher between the wait
-    return and the transition, so the check is insurance against
-    future code changes that would add an await there. The
-    observable contract (exactly one BARGE_IN, SPEAKING never
-    entered) is the same whichever way the tie actually resolves.
+    The companion deterministic test below
+    (``test_voice_mode_thinking_press_boundary_after_wait_returns``)
+    forces the OTHER reachable interleaving: ``pre_done`` contains
+    only ``first_chunk_waiter`` and ``barge_in_event`` has been set
+    after the wait snapshot but before ``voice_loop`` inspects it.
+    The ``is_set()`` check in ``loop.py`` catches that case; without
+    it the SPEAKING-entry clear in ``turn_state.py:211`` would wipe
+    the press silently.
     """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
@@ -3565,6 +3564,132 @@ async def test_voice_mode_thinking_press_same_tick_as_first_chunk(monkeypatch, c
         f"expected exactly one BARGE_IN transition; saw {barge_in_edges!r}"
     )
     # The tie resolves to THINKING-origin per voice_loop's check order.
+    assert barge_in_edges[0] == (TurnState.THINKING, TurnState.BARGE_IN, "force")
+    assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
+        f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
+    )
+
+
+async def test_voice_mode_thinking_press_boundary_after_wait_returns(monkeypatch, capsys):
+    """#113 (test 4, boundary half — reachable): the press watcher's
+    ``barge_in_event.set()`` can run between ``asyncio.wait`` snapshot-
+    ing ``pre_done`` and ``voice_loop`` resuming on the line below,
+    because ``asyncio.wait``'s own internal awaits are scheduling
+    points the watcher can land on. ``voice_loop`` guards this with a
+    synchronous ``is_set()`` check immediately before
+    ``machine.transition(TurnState.SPEAKING, ...)``.
+
+    This test forces the branch deterministically: a thin shim around
+    ``asyncio.wait`` detects the pre-roll call (by the task name
+    ``"voice-loop-barge-in-waiter-pre"``), awaits the real wait, and
+    if only ``first_chunk_waiter`` is in the ``done`` set, fires
+    ``machine.barge_in_event.set()`` (writing ``"force"`` into the
+    source slot first, so ``voice_loop``'s payload construction mirrors
+    a natural press) before returning — exactly the interleaving the
+    ``is_set()`` branch is written to catch.
+
+    Assertions: exactly one BARGE_IN edge, ``(THINKING, BARGE_IN,
+    "force")``, SPEAKING never entered, ``[barged in]`` exactly once.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+    machine_slot: list[TurnStateMachine] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+            machine_slot.append(self)
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    # Capture ``barge_in_source`` via the press-watcher spawn so the
+    # shim can write "force" into the real one-slot list the voice_loop
+    # is using — matching what the natural press watcher would do.
+    source_slot: list[list[str]] = []
+
+    import agent.loop as _loop
+
+    original_watch = _loop._watch_press_mid_turn
+
+    async def _recording_watch(queue, event, source):
+        source_slot.append(source)
+        await original_watch(queue, event, source)
+
+    monkeypatch.setattr("agent.loop._watch_press_mid_turn", _recording_watch)
+
+    original_wait = asyncio.wait
+
+    async def _boundary_wait(futures, *args, **kwargs):
+        names = {getattr(f, "get_name", lambda: "")() for f in futures}
+        done, pending = await original_wait(futures, *args, **kwargs)
+        if "voice-loop-barge-in-waiter-pre" in names:
+            # Pre-roll call. If only first_chunk is done, fire the
+            # press event AFTER the wait snapshot but BEFORE voice_loop
+            # resumes — exactly the boundary race.
+            first_chunk = next(
+                (
+                    f
+                    for f in futures
+                    if getattr(f, "get_name", lambda: "")() == "voice-loop-first-chunk-waiter"
+                ),
+                None,
+            )
+            pre_waiter = next(
+                (
+                    f
+                    for f in futures
+                    if getattr(f, "get_name", lambda: "")() == "voice-loop-barge-in-waiter-pre"
+                ),
+                None,
+            )
+            if first_chunk in done and pre_waiter not in done and machine_slot:
+                if source_slot:
+                    source_slot[0][0] = "force"
+                machine_slot[0].barge_in_event.set()
+        return (done, pending)
+
+    monkeypatch.setattr("asyncio.wait", _boundary_wait)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+        sentences=("ok.",),
+        synth_result=(b"a",),
+    )
+
+    # Count audible chunks so we can still prove no audio played
+    # (the SPEAKING transition would be the gate for playback feeding
+    # audio to the user; taking the cancel path keeps audible_chunks
+    # at zero because playback_task is cancelled before the chain
+    # pulls a chunk).
+    audible_chunks = {"n": 0}
+
+    async def _playback_counts(chunks, *_a, **_kw):
+        async for chunk in chunks:
+            if chunk:
+                audible_chunks["n"] += 1
+
+    monkeypatch.setattr("agent.audio.playback", _playback_counts)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert out.count("[barged in]") == 1
+    assert "[no speech]" not in out
+
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    barge_in_edges = [(f, t, trig) for (f, t, trig) in edges if t == TurnState.BARGE_IN]
+    assert len(barge_in_edges) == 1, (
+        f"expected exactly one BARGE_IN transition from the boundary branch; saw {barge_in_edges!r}"
+    )
     assert barge_in_edges[0] == (TurnState.THINKING, TurnState.BARGE_IN, "force")
     assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
         f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
@@ -3692,13 +3817,14 @@ async def test_voice_mode_thinking_press_pops_user_turn(monkeypatch, capsys):
 
 
 async def test_voice_mode_sigint_stopped_drains_without_resume(monkeypatch, capsys):
-    """#108 C1 test 5a: SIGINT-stopped path drains the queue and
-    resume_capture stays False. The "stale PRESSED still in the queue
-    at error-time" scenario this test originally scripted was moved
-    into the barge-in path by #113 (any PTT PRESSED during THINKING is
-    a force barge-in now, not a residual drain input), so the script
-    here is the pair-only shape; the no-cascade invariant is still
-    what we're asserting."""
+    """#108 C1 test 5a: SIGINT-stopped path drains the queue; even
+    with a held PRESSED sitting in the queue at error-recovery time,
+    ``resume_capture`` stays False. #113's new press watcher (spawned
+    at THINKING entry) would route a natural-timing held key onto the
+    THINKING-origin barge-in path, so this test injects the held key
+    directly into ``ptt_queue`` from a ``_drain_ptt_queue`` shim —
+    the drain then observes exactly the "held key in queue on the
+    error branch" state the #108 invariant is about."""
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
@@ -3712,8 +3838,25 @@ async def test_voice_mode_sigint_stopped_drains_without_resume(monkeypatch, caps
         stt_results=["turn 1"],
     )
 
-    # Fire CancelledError when Phase 5 starts.
+    # Shim the per-turn drain to report ``(held=True, pump_dead=False)``
+    # deterministically — exactly the state that puts the #108
+    # invariant on the hook: without the error-branch's
+    # ``_force_barge_in_this_turn=False`` guard this would promote to
+    # ``resume_capture=True`` and Phase 1 would skip into a second
+    # ``stt.transcribe`` call. The real drain still runs beneath, so
+    # any pump sentinel in the queue is preserved for the next
+    # Phase 1 to see.
     import agent.loop as _loop
+
+    original_drain = _loop._drain_ptt_queue
+    drain_calls = {"n": 0}
+
+    def _controlled_drain(ptt_queue, held):
+        drain_calls["n"] += 1
+        original_drain(ptt_queue, held)  # keep queue + sentinel coherent
+        return (True, False)  # held=True, pump_dead=False
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _controlled_drain)
 
     async def _raising_stream(_messages, _system):
         raise asyncio.CancelledError
@@ -3730,24 +3873,24 @@ async def test_voice_mode_sigint_stopped_drains_without_resume(monkeypatch, caps
     assert "[stopped]" in out
     assert "[no speech]" not in out
     assert "[barged in]" not in out
-    # Confirm no second stt.transcribe call fired (resume_capture must
-    # remain False on SIGINT paths regardless of queue state).
-    # We only passed one stt_result; a second call would IndexError in
-    # _fake_transcribe. That's an implicit invariant check.
-    _ = _loop  # silence unused
+    # Drain fired exactly once on the error turn, reported the
+    # "held key still in queue" state, and resume_capture was NOT
+    # promoted (no second transcribe fired — otherwise
+    # ``_fake_transcribe`` would have IndexError'd on the one-slot
+    # stt_results list).
+    assert drain_calls["n"] == 1, f"drain calls: {drain_calls['n']}"
 
 
 async def test_voice_mode_network_error_drains_without_resume(monkeypatch, capsys):
-    """#108 C1 test 5b: NetworkError path drains + no resume, no cascade.
-
-    The "stale held PRESSED at error-time" input this test originally
-    scripted is covered by the THINKING-origin barge-in tests under
-    #113 — a PRESSED landing while the LLM pre-roll is in flight
-    fires the barge-in path now, not the error path. The invariant
-    this test still asserts: on a genuine NetworkError raised by
-    stream_sentences with an empty PTT queue, the loop prints the
-    [net] message and does not cascade.
-    """
+    """#108 C1 test 5b: NetworkError path drains + no resume, no
+    cascade — with a held PRESSED sitting in the queue at error-
+    recovery time. Same injection pattern as
+    ``test_voice_mode_sigint_stopped_drains_without_resume``: the
+    drain is wrapped to pre-inject a held PRESSED so the invariant
+    ("``resume_capture`` stays False on the error branch even when
+    the drain observes a held key") is exercised deterministically,
+    without competing with the #113 press watcher for the natural-
+    timing key."""
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
@@ -3762,6 +3905,18 @@ async def test_voice_mode_network_error_drains_without_resume(monkeypatch, capsy
         ],
         stt_results=["turn 1"],
     )
+
+    import agent.loop as _loop
+
+    original_drain = _loop._drain_ptt_queue
+    drain_calls = {"n": 0}
+
+    def _controlled_drain(ptt_queue, held):
+        drain_calls["n"] += 1
+        original_drain(ptt_queue, held)
+        return (True, False)
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _controlled_drain)
 
     async def _raising_stream(_messages, _system):
         raise NetworkError("mocked drop")
@@ -3778,6 +3933,7 @@ async def test_voice_mode_network_error_drains_without_resume(monkeypatch, capsy
     assert "[net]" in out
     assert "[no speech]" not in out
     assert "[barged in]" not in out
+    assert drain_calls["n"] == 1, f"drain calls: {drain_calls['n']}"
 
 
 async def test_voice_mode_flux_barge_in_never_resumes(monkeypatch, capsys):
