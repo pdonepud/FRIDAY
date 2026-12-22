@@ -248,8 +248,8 @@ async def _tee(src: AsyncIterator[str], collect: list[str]) -> AsyncIterator[str
         yield chunk
 
 
-async def _cancel_and_reap(task: asyncio.Task) -> bool:
-    """Cancel + await ``task`` and report whether a parent cancel landed here.
+def _cancel_child(task: asyncio.Task) -> int:
+    """Snapshot the current task's cancelling count, then cancel ``task``.
 
     #113 (post-review fix B): the inner finally in ``voice_loop``
     cancels ``barge_in_waiter_pre`` and ``press_watcher_task`` under
@@ -259,30 +259,39 @@ async def _cancel_and_reap(task: asyncio.Task) -> bool:
     while we are blocked on the child), silently absorbing the first
     Ctrl+C so the user has to press it twice.
 
-    This helper snapshots ``asyncio.current_task().cancelling()``
-    BEFORE cancelling the child, awaits it, catches
-    ``CancelledError`` (child-only cancels are expected), and
-    returns ``True`` iff the parent task's cancelling-count grew —
-    the signal that a cancel was aimed at the parent while we were
-    awaiting the child. The caller ORs the return into a flag so
-    the remaining cleanup still runs, then re-raises
-    ``CancelledError`` once at the end of the finally.
+    The caller writes the ``await`` inline (rather than through an
+    async helper) because awaiting through a helper coroutine while
+    an exception is in flight through this finally makes
+    ``coverage.py``'s tracer drop recording — the ``trace-changed``
+    warning in the ``pytrace`` core, silent gaps in the C-tracer.
+    Runtime behaviour is unaffected either way, but inlining the
+    await keeps the Phase-5 typed-exception handlers recorded in
+    coverage output.
 
-    Scope: this helper is intentionally used only at the two
-    cleanup sites introduced by #113. Pre-existing cleanup sites
-    (playback_task, phase5_tasks drain, synth_iter / sentence_iter
-    aclose, barge_in_mic.aclose) retain their original
-    ``contextlib.suppress`` pattern; migrating them is a possible
-    follow-up but out of scope here.
+    Returns the pre-cancel ``cancelling()`` count for
+    :func:`_parent_cancel_landed` to compare against after the
+    inline ``await``.
     """
     current = asyncio.current_task()
     before = current.cancelling() if current is not None else 0
     if not task.done():
         task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    return before
+
+
+def _parent_cancel_landed(before: int) -> bool:
+    """Return True iff the parent task's cancelling count grew past ``before``.
+
+    Companion to :func:`_cancel_child`. The caller runs the
+    ``await child`` between the two calls; a CancelledError raised
+    on that await is a child-only cancel (expected) and is caught
+    by the caller's ``except asyncio.CancelledError: pass``. A
+    growth in ``asyncio.current_task().cancelling()`` across the
+    pair means a cancel was aimed at the parent while it awaited
+    the child, so the caller ORs ``True`` into ``parent_cancelled``
+    and re-raises ``CancelledError`` once at the end of the finally.
+    """
+    current = asyncio.current_task()
     after = current.cancelling() if current is not None else 0
     return after > before
 
@@ -1123,9 +1132,11 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                             # itself (e.g. SIGINT) landing on that
                             # ``await`` would be swallowed by the
                             # suppress. The inner ``finally`` below
-                            # reaps the task with the ``_cancel_and_reap``
-                            # helper, which re-raises a parent cancel
-                            # after the remaining cleanup has run.
+                            # reaps the task via the inline
+                            # ``_cancel_child`` + ``await`` +
+                            # ``_parent_cancel_landed`` trio, which
+                            # re-raises a parent cancel after the
+                            # remaining cleanup has run.
                             if not barge_in_waiter_pre.done():
                                 barge_in_waiter_pre.cancel()
 
@@ -1233,9 +1244,10 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # awaiting one of the children this finally
                         # reaps. For the two sites this PR added
                         # (``barge_in_waiter_pre`` and
-                        # ``press_watcher_task``) we route through
-                        # ``_cancel_and_reap`` and OR the "parent
-                        # cancel landed here" return into a flag.
+                        # ``press_watcher_task``) we snapshot
+                        # ``cancelling()`` via ``_cancel_child``,
+                        # await the child inline, and OR
+                        # ``_parent_cancel_landed`` into a flag.
                         # All the remaining cleanup still runs
                         # (playback_task, phase5_tasks drain,
                         # synth_iter + sentence_iter aclose,
@@ -1278,12 +1290,32 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # cancel branch and on the empty-stream path
                         # it is still bound to the task. ``is not
                         # None`` + ``not done()`` guard covers all
-                        # three paths. ``_cancel_and_reap`` returns
-                        # True iff a cancel aimed at ``voice_loop``
-                        # landed on the ``await`` — fix B's parent-
-                        # cancel preservation.
+                        # three paths. ``_parent_cancel_landed``
+                        # reports whether a cancel aimed at
+                        # ``voice_loop`` landed on the ``await``
+                        # below — fix B's parent-cancel preservation.
+                        #
+                        # The ``await`` is inline on purpose: awaiting
+                        # through an async helper (a short-lived
+                        # earlier ``_cancel_and_reap`` coroutine
+                        # that bundled the cancel + await + flag
+                        # computation) while an exception is in
+                        # flight through this finally makes
+                        # ``coverage.py``'s C-tracer drop
+                        # recording for the rest of the function
+                        # body (``trace-changed`` warning in the
+                        # ``pytrace`` core), so the Phase-5 typed-
+                        # exception handlers below silently show up
+                        # as missing in coverage reports. Keeping
+                        # the await inline avoids that. Runtime
+                        # behaviour is unaffected either way.
                         if barge_in_waiter_pre is not None and not barge_in_waiter_pre.done():
-                            if await _cancel_and_reap(barge_in_waiter_pre):
+                            _before = _cancel_child(barge_in_waiter_pre)
+                            try:
+                                await barge_in_waiter_pre
+                            except asyncio.CancelledError:
+                                pass
+                            if _parent_cancel_landed(_before):
                                 parent_cancelled = True
                         # #113: press_watcher_task cleanup when it is
                         # NOT already in phase5_tasks (i.e., SPEAKING
@@ -1295,25 +1327,24 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # empty-stream path all leave it standalone.
                         # The task either returned on PRESSED (done)
                         # or is still awaiting the queue (cancel +
-                        # await). In both cases we reap the task via
-                        # ``_cancel_and_reap``; a non-CancelledError
-                        # exception from the watcher itself (defensive
-                        # — ``_watch_press_mid_turn`` is not
-                        # structured to raise today) is swallowed to
-                        # preserve the pre-fix behaviour of
-                        # ``suppress(CancelledError, Exception)``.
+                        # await). ``contextlib.suppress(Exception)``
+                        # keeps the pre-fix defensive swallow for a
+                        # watcher that raises a non-CancelledError
+                        # exception (not possible today — the walker
+                        # is not structured to raise), without a new
+                        # BLE001 ignore. The inline-await rationale
+                        # above applies here too.
                         if (
                             press_watcher_task is not None
                             and press_watcher_task not in phase5_tasks
                         ):
-                            # ``contextlib.suppress(Exception)`` keeps
-                            # the pre-fix defensive swallow for a
-                            # watcher that raises a non-CancelledError
-                            # exception (not possible today). Using
-                            # suppress rather than ``except Exception``
-                            # avoids a new BLE001 ignore.
                             with contextlib.suppress(Exception):
-                                if await _cancel_and_reap(press_watcher_task):
+                                _before = _cancel_child(press_watcher_task)
+                                try:
+                                    await press_watcher_task
+                                except asyncio.CancelledError:
+                                    pass
+                                if _parent_cancel_landed(_before):
                                     parent_cancelled = True
                         # Drain phase5_tasks on the SPEAKING path.
                         # Empty-stream path leaves phase5_tasks as

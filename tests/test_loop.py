@@ -4801,13 +4801,12 @@ async def test_voice_mode_force_barge_in_with_dead_pump_does_not_resume(monkeypa
     )
 
 
-async def test_cancel_and_reap_child_only_cancel_returns_false():
-    """#113 (post-review fix B): ``_cancel_and_reap`` must return
-    ``False`` when only the child task is cancelled — no cancel was
-    aimed at the parent — and the ``CancelledError`` from the child
-    must not propagate out of the helper.
+async def test_cancel_child_and_parent_cancel_landed_child_only_returns_false():
+    """#113 (post-review fix B): the ``_cancel_child`` + inline-await
+    + ``_parent_cancel_landed`` trio must report ``False`` when only
+    the child task is cancelled — no cancel was aimed at the parent.
     """
-    from agent.loop import _cancel_and_reap
+    from agent.loop import _cancel_child, _parent_cancel_landed
 
     async def _inner():
         try:
@@ -4819,21 +4818,27 @@ async def test_cancel_and_reap_child_only_cancel_returns_false():
     # Yield so the child actually starts running on the loop.
     await asyncio.sleep(0)
 
-    result = await _cancel_and_reap(child)
+    before = _cancel_child(child)
+    try:
+        await child
+    except asyncio.CancelledError:
+        pass
+    result = _parent_cancel_landed(before)
 
     assert result is False, f"child-only cancel must return False; got {result!r}"
     assert child.done(), "child must be reaped (done=True)"
 
 
-async def test_cancel_and_reap_parent_cancel_returns_true():
-    """#113 (post-review fix B): ``_cancel_and_reap`` must return
-    ``True`` when a cancel is aimed at the PARENT task while the
-    parent is awaiting the child inside the helper. The helper
-    detects this by comparing ``asyncio.current_task().cancelling()``
-    before and after, and the caller is expected to re-raise
-    ``CancelledError`` after the remaining cleanup has run.
+async def test_cancel_child_and_parent_cancel_landed_parent_cancel_returns_true():
+    """#113 (post-review fix B): the ``_cancel_child`` + inline-await
+    + ``_parent_cancel_landed`` trio must report ``True`` when a cancel
+    is aimed at the PARENT task while the parent is awaiting the child
+    between the two calls. Comparing ``cancelling()`` before and after
+    the await detects this; the caller ORs the return into
+    ``parent_cancelled`` and re-raises ``CancelledError`` after the
+    remaining cleanup has run.
     """
-    from agent.loop import _cancel_and_reap
+    from agent.loop import _cancel_child, _parent_cancel_landed
 
     saw_result: list[bool] = []
     parent_entered = asyncio.Event()
@@ -4846,19 +4851,24 @@ async def test_cancel_and_reap_parent_cancel_returns_true():
         await asyncio.sleep(0)
         parent_entered.set()
         try:
-            result = await _cancel_and_reap(child)
-            saw_result.append(result)
+            before = _cancel_child(child)
+            try:
+                await child
+            except asyncio.CancelledError:
+                pass
+            saw_result.append(_parent_cancel_landed(before))
         except asyncio.CancelledError:
-            # The helper must NOT re-raise on parent cancel — it
-            # returns a flag so the caller can run remaining cleanup
-            # first. If we get here, the helper mis-implemented the
-            # pattern.
+            # The inline pattern must NOT re-raise on parent cancel —
+            # the ``except asyncio.CancelledError: pass`` catches the
+            # child's cancel, and ``_parent_cancel_landed`` returns
+            # the flag so the caller can run remaining cleanup first.
+            # If we get here, the inline pattern mis-implemented.
             saw_result.append(None)  # type: ignore[arg-type]
             raise
 
     parent = asyncio.create_task(_parent(), name="cancel-reap-parent")
     await parent_entered.wait()
-    # Fire a cancel at the parent while it is inside the helper's
+    # Fire a cancel at the parent while it is inside the inline
     # ``await child`` (which just scheduled the child's cancel and
     # is about to await its termination).
     await asyncio.sleep(0)
@@ -4874,22 +4884,23 @@ async def test_cancel_and_reap_parent_cancel_returns_true():
 async def test_voice_mode_parent_cancel_in_inner_finally_prints_stopped(monkeypatch, capsys):
     """#113 (post-review fix B integration): the inner finally's
     ``if parent_cancelled: raise asyncio.CancelledError`` path fires
-    when a parent cancel lands during one of the helper-tracked
+    when a parent cancel lands during one of the inline-await
     cleanup sites. The outer ``except asyncio.CancelledError`` handler
     then prints ``[stopped]`` and the loop continues to Phase 1,
     where the pump sentinel ends the run with exit code 2.
 
-    The helper's child-task + current-task machinery is covered by
-    the unit tests above; this integration test exercises the voice
-    loop composition — the finally runs, sets ``parent_cancelled``,
-    and the surrounding error-recovery path handles the re-raised
-    ``CancelledError`` the same way a SIGINT at the same point would.
+    The ``_cancel_child`` / ``_parent_cancel_landed`` helpers' own
+    pre-/post-await comparison is covered by the unit tests above;
+    this integration test exercises the voice loop composition —
+    the finally runs, sets ``parent_cancelled``, and the surrounding
+    error-recovery path handles the re-raised ``CancelledError`` the
+    same way a SIGINT at the same point would.
 
-    Patches ``_cancel_and_reap`` to return True on its first call so
-    we can observe the re-raise deterministically without racing an
-    external cancel against ``voice_loop``'s await — ``uncancel()``
-    then reports ``remaining == 0`` because no real cancel landed,
-    which drives the ``[stopped]`` branch.
+    Patches ``_parent_cancel_landed`` to return True on its first call
+    so we can observe the re-raise deterministically without racing
+    an external cancel against ``voice_loop``'s await —
+    ``uncancel()`` then reports ``remaining == 0`` because no real
+    cancel landed, which drives the ``[stopped]`` branch.
     """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
@@ -4897,20 +4908,19 @@ async def test_voice_mode_parent_cancel_in_inner_finally_prints_stopped(monkeypa
 
     import agent.loop as _loop
 
-    original_reap = _loop._cancel_and_reap
-    reap_calls = {"n": 0}
+    original_landed = _loop._parent_cancel_landed
+    landed_calls = {"n": 0}
 
-    async def _simulated_parent_cancel_reap(task):
-        reap_calls["n"] += 1
-        # Let the real reap finish the child; only override the
-        # return value on the first call so the inner finally's
-        # ``if parent_cancelled`` branch fires once.
-        real_result = await original_reap(task)
-        if reap_calls["n"] == 1:
+    def _simulated_parent_cancel_landed(before):
+        landed_calls["n"] += 1
+        # Only override the first call so the inner finally's
+        # ``if parent_cancelled`` branch fires once; subsequent
+        # calls use the real comparison.
+        if landed_calls["n"] == 1:
             return True
-        return real_result
+        return original_landed(before)
 
-    monkeypatch.setattr("agent.loop._cancel_and_reap", _simulated_parent_cancel_reap)
+    monkeypatch.setattr("agent.loop._parent_cancel_landed", _simulated_parent_cancel_landed)
 
     # Empty synth so turn 1 takes the empty-stream path, where
     # ``barge_in_waiter_pre`` is still live when the inner finally
@@ -4945,6 +4955,6 @@ async def test_voice_mode_parent_cancel_in_inner_finally_prints_stopped(monkeypa
     )
     # Fix B's "return True" fired on the first helper call —
     # ``barge_in_waiter_pre`` cleanup on the empty-stream path.
-    assert reap_calls["n"] >= 1, (
-        f"helper must be called at least once during turn 1 cleanup; saw {reap_calls['n']}"
+    assert landed_calls["n"] >= 1, (
+        f"helper must be called at least once during turn 1 cleanup; saw {landed_calls['n']}"
     )
