@@ -251,6 +251,7 @@ async def _tee(src: AsyncIterator[str], collect: list[str]) -> AsyncIterator[str
 async def _mark_first_chunk(
     src: AsyncIterator[bytes],
     first_chunk_event: asyncio.Event,
+    playback_gate: asyncio.Event,
 ) -> AsyncIterator[bytes]:
     """Pass PCM chunks through, setting ``first_chunk_event`` on the first chunk.
 
@@ -259,6 +260,18 @@ async def _mark_first_chunk(
     actually observes its first audio chunk — not when the lazy
     generator is merely wired up. Lifted to module scope (not a
     closure) to match ``_tee``'s pattern and avoid B023.
+
+    #113 (post-review): on the first non-empty chunk, this generator
+    SETS ``first_chunk_event`` and then AWAITS ``playback_gate``
+    before yielding that chunk downstream. ``voice_loop`` opens the
+    gate only after the SPEAKING-decision branch runs (no ``await``
+    between the pre-roll ``is_set()`` check and the gate set), so on
+    any THINKING-origin cancel path (pre-roll waiter wins, or the
+    boundary ``is_set()`` branch) the gate stays shut, ``playback_task``
+    is blocked here and cancelled by ``voice_loop``'s cleanup before
+    PortAudio ever buffers PCM — a zero-audio guarantee. Later chunks
+    are unaffected (the gate stays set for the rest of the turn).
+    Worst-case normal-path latency: one event-loop iteration.
     """
     first = True
     async for chunk in src:
@@ -269,6 +282,7 @@ async def _mark_first_chunk(
         if first and chunk:
             first_chunk_event.set()
             first = False
+            await playback_gate.wait()
         yield chunk
 
 
@@ -872,6 +886,15 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 # deterministic" to deterministic now.
                 sentence_iter: AsyncIterator[str] | None = None
                 synth_iter: AsyncIterator[bytes] | None = None
+                # #113 (post-review): playback gate. ``_mark_first_chunk``
+                # awaits this before yielding the FIRST non-empty chunk
+                # to ``audio.playback``. ``voice_loop`` sets it only on
+                # the SPEAKING-decision branch (no ``await`` between the
+                # pre-roll ``is_set()`` check and the gate set), so on
+                # any THINKING-origin cancel path the chunk never
+                # reaches playback — zero audio ever buffered by
+                # PortAudio on a cancel.
+                playback_gate = asyncio.Event()
                 # #72 commit 3: LISTENING -> THINKING at Phase 5
                 # entry (LLM call about to start). #72 commit 4
                 # (ADR-0005 Decision 4): THINKING -> SPEAKING spawns
@@ -904,24 +927,26 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 # mic-open flip behind it when EC lands.
                 machine.barge_in_event.clear()
                 machine.transition(TurnState.THINKING, trigger="loop")
-                # #113: spawn the press watcher at THINKING entry (not
-                # SPEAKING entry) so a PRESSED during the pre-audio
-                # pause cancels immediately. One watcher lives for the
-                # whole of Phase 5; it fires on the first PRESSED and
-                # returns. When SPEAKING is entered normally, the task
-                # is included in ``phase5_tasks`` so the existing drain
-                # handles it; when the pre-roll or boundary race takes
-                # the THINKING-origin cancel path, the inner finally
-                # cancels+awaits it directly.
-                press_watcher_task = asyncio.create_task(
-                    _watch_press_mid_turn(
-                        ptt_queue,
-                        machine.barge_in_event,
-                        barge_in_source,
-                    ),
-                    name="voice-loop-press-watcher",
-                )
                 try:
+                    # #113 (post-review): spawn the press watcher
+                    # INSIDE the try so the inner finally reaps it
+                    # even if build_messages or any pre-roll setup
+                    # below raises — e.g. a CancelledError or
+                    # NetworkError from the context-assembly call
+                    # that would otherwise orphan the watcher and
+                    # let it consume the user's next PRESSED.
+                    # Original #113 spawn was between the THINKING
+                    # transition and the try, which only happens to
+                    # be safe today because there is no ``await``
+                    # between those two points (CodeRabbit note).
+                    press_watcher_task = asyncio.create_task(
+                        _watch_press_mid_turn(
+                            ptt_queue,
+                            machine.barge_in_event,
+                            barge_in_source,
+                        ),
+                        name="voice-loop-press-watcher",
+                    )
                     # #79: context assembly builds the (system,
                     # messages) pair per ADR-0007 — memories retrieved
                     # + budget-pruned, buffer pruned chronologically,
@@ -947,7 +972,7 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     # run during the pre-audio THINKING window"
                     # invariant.
                     first_chunk_event = asyncio.Event()
-                    wrapped_synth = _mark_first_chunk(synth_iter, first_chunk_event)
+                    wrapped_synth = _mark_first_chunk(synth_iter, first_chunk_event, playback_gate)
                     playback_task = asyncio.create_task(
                         audio.playback(wrapped_synth),
                         name="voice-loop-playback",
@@ -1048,24 +1073,44 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                                 # Transition for real and spawn the
                                 # mic + detector + fresh waiter.
                                 machine.transition(TurnState.SPEAKING, trigger="loop")
-                                # #113: cancel+await the pre-roll
-                                # waiter AFTER the SPEAKING transition
-                                # fires. turn_state's clear-on-SPEAKING
-                                # has now reset ``barge_in_event``, so
-                                # barge_in_waiter_pre will not
+                                # #113 (post-review): open the playback
+                                # gate here so ``_mark_first_chunk``
+                                # can release the first chunk to
+                                # ``audio.playback``. The gate stays
+                                # shut on any THINKING-origin cancel
+                                # path above this point, so no PCM is
+                                # ever buffered by PortAudio before
+                                # ``voice_loop`` decides SPEAKING.
+                                # No ``await`` between the ``is_set()``
+                                # check (line 1056) and this set.
+                                playback_gate.set()
+                                # #113: cancel the pre-roll waiter
+                                # AFTER the SPEAKING transition fires.
+                                # turn_state's clear-on-SPEAKING has
+                                # now reset ``barge_in_event``, so
+                                # ``barge_in_waiter_pre`` will not
                                 # complete naturally (it was created
                                 # before the clear). A fresh
                                 # ``barge_in_waiter`` picks up any
                                 # post-SPEAKING ``set()``; leaving
-                                # barge_in_waiter_pre hanging would
-                                # spuriously fire on a later press
-                                # and double with the SPEAKING-era
-                                # waiter.
+                                # ``barge_in_waiter_pre`` hanging
+                                # would spuriously fire on a later
+                                # press and double with the
+                                # SPEAKING-era waiter.
+                                #
+                                # Post-review: we do NOT ``await`` the
+                                # cancelled task inside
+                                # ``contextlib.suppress(CancelledError)``
+                                # here — a cancel aimed at
+                                # ``voice_loop`` itself (e.g. SIGINT)
+                                # landing on that ``await`` would be
+                                # swallowed by the suppress. The inner
+                                # ``finally`` below reaps the task
+                                # with the same pattern it uses for
+                                # the other waiter/task cleanups, and
+                                # it runs regardless.
                                 if not barge_in_waiter_pre.done():
                                     barge_in_waiter_pre.cancel()
-                                with contextlib.suppress(asyncio.CancelledError):
-                                    await barge_in_waiter_pre
-                                barge_in_waiter_pre = None
 
                                 # Hoist the mic generator so we can
                                 # explicitly ``aclose()`` it in the
@@ -1196,13 +1241,20 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                             with contextlib.suppress(asyncio.CancelledError):
                                 await first_chunk_waiter
                         # #113: barge_in_waiter_pre cleanup. On the
-                        # SPEAKING-entry branch it was already cancelled
-                        # and the local was set to ``None`` right after
-                        # the SPEAKING transition; on the pre-roll
-                        # THINKING-origin cancel branch and on the
-                        # empty-stream path it is still bound to the
-                        # task. Guard with ``is not None`` and
-                        # ``not done()`` for both paths.
+                        # SPEAKING-entry branch it was already
+                        # cancelled right after the SPEAKING
+                        # transition (post-review: we no longer await
+                        # it inline there, to avoid swallowing a
+                        # cancel aimed at ``voice_loop`` itself). On
+                        # the pre-roll THINKING-origin cancel branch
+                        # and on the empty-stream path it is still
+                        # bound to the task. Guard with ``is not
+                        # None`` and ``not done()`` for all three
+                        # paths — the SPEAKING branch's cancel has
+                        # typically landed by the time the finally
+                        # runs (done()=True), but the
+                        # ``and not done()`` short-circuit protects
+                        # against the race where it has not.
                         if barge_in_waiter_pre is not None and not barge_in_waiter_pre.done():
                             barge_in_waiter_pre.cancel()
                             with contextlib.suppress(asyncio.CancelledError):

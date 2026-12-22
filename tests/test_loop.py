@@ -3544,12 +3544,18 @@ async def test_voice_mode_thinking_press_same_tick_as_first_chunk(monkeypatch, c
         stt_results=["turn 1"],
     )
 
-    async def _slow_playback(chunks, *_a, **_kw):
-        async for _ in chunks:
-            pass
+    # Count audible chunks so the test can assert the first-chunk
+    # gate (post-review fix 2): on a THINKING-origin cancel, no PCM
+    # ever reaches playback.
+    audible_chunks = {"n": 0}
+
+    async def _counting_playback(chunks, *_a, **_kw):
+        async for chunk in chunks:
+            if chunk:
+                audible_chunks["n"] += 1
         await asyncio.Event().wait()
 
-    monkeypatch.setattr("agent.audio.playback", _slow_playback)
+    monkeypatch.setattr("agent.audio.playback", _counting_playback)
 
     exit_code = await _run_voice_until_done(timeout=5.0)
     assert exit_code == 2
@@ -3567,6 +3573,11 @@ async def test_voice_mode_thinking_press_same_tick_as_first_chunk(monkeypatch, c
     assert barge_in_edges[0] == (TurnState.THINKING, TurnState.BARGE_IN, "force")
     assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
         f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
+    )
+    # Zero-audio guarantee — the first-chunk gate keeps PCM out of
+    # playback until the SPEAKING decision runs.
+    assert audible_chunks["n"] == 0, (
+        f"no audio must play on a THINKING-origin cancel; observed {audible_chunks['n']} chunks"
     )
 
 
@@ -3694,6 +3705,17 @@ async def test_voice_mode_thinking_press_boundary_after_wait_returns(monkeypatch
     assert not any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
         f"SPEAKING must never be entered on a THINKING-origin cancel; edges={edges!r}"
     )
+    # Post-review fix 2: zero-audio guarantee on the boundary branch.
+    # Before the first-chunk gate landed, this assertion failed —
+    # ``audio.playback`` would observe the first ``b"a"`` chunk before
+    # ``voice_loop`` resumed to run the ``is_set()`` check and take
+    # the cancel path. After the gate, ``_mark_first_chunk`` awaits
+    # the gate before yielding, and ``playback_task`` is cancelled
+    # while blocked on it.
+    assert audible_chunks["n"] == 0, (
+        f"first-chunk gate must keep PCM out of playback on the boundary branch; "
+        f"observed {audible_chunks['n']} chunks"
+    )
 
 
 async def test_voice_mode_thinking_press_preserves_pump_sentinel(monkeypatch, capsys):
@@ -3814,6 +3836,159 @@ async def test_voice_mode_thinking_press_pops_user_turn(monkeypatch, capsys):
     # Phase 4 appended "turn 1" as user; the THINKING-origin cancel
     # popped it; no assistant turn was ever appended.
     assert turns == [], f"buffer should be empty after a THINKING-origin cancel; got {turns!r}"
+
+
+async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, capsys):
+    """#113 (post-review fix 1): a ``NetworkError`` raised from
+    ``build_messages`` must not orphan the THINKING-entry press
+    watcher. Before fix 1, the watcher was spawned immediately
+    before the ``try:`` that wraps ``build_messages``. Moving the
+    spawn INSIDE the try makes the invariant structurally obvious:
+    any exception from ``build_messages`` (or any other pre-roll
+    setup) hits the inner finally, which reaps the watcher via the
+    ``not in phase5_tasks`` branch.
+
+    Deterministic shape: build_messages raises on turn 1; a
+    ``THINKING -> LISTENING`` observer fires an ``asyncio.Event`` so
+    turn 2's PRESSED only enters the queue AFTER error recovery has
+    finished and reaped the first watcher. Turn 2 then runs
+    normally — ``build_messages`` is called a second time and
+    playback runs to completion.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    from agent.claude import NetworkError
+
+    build_calls = {"n": 0}
+    playback_calls = {"n": 0}
+    recovery_done = asyncio.Event()
+
+    class _RecoverySignalingMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(self._signal)
+
+        @staticmethod
+        def _signal(f, t, trig, _p):
+            # _recover_to_listening_from_phase5 fires THINKING ->
+            # LISTENING on the error branch — the signal that the
+            # press watcher has already been reaped by the inner
+            # finally.
+            if f == TurnState.THINKING and t == TurnState.LISTENING:
+                recovery_done.set()
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _RecoverySignalingMachine)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            # Hold turn 2's PRESSED until the first watcher has been
+            # reaped (otherwise it would be consumed by that watcher
+            # while turn 1 is still executing).
+            ("wait", recovery_done),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1", "turn 2"],
+    )
+
+    import agent.loop as _loop
+
+    original_build = _loop.build_messages
+
+    async def _flaky_build(user, buffer, system):
+        build_calls["n"] += 1
+        if build_calls["n"] == 1:
+            raise NetworkError("build_messages crash on turn 1")
+        return await original_build(user, buffer, system)
+
+    monkeypatch.setattr("agent.loop.build_messages", _flaky_build)
+
+    async def _counting_playback(chunks, *_a, **_kw):
+        playback_calls["n"] += 1
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _counting_playback)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[net]" in out, f"turn 1 error must print [net]; stdout was:\n{out!r}"
+    assert "[barged in]" not in out, f"no barge-in on the recovery turn; stdout was:\n{out!r}"
+    assert build_calls["n"] == 2, (
+        f"build_messages must be called twice (turn 1 raises, turn 2 succeeds); "
+        f"got {build_calls['n']}"
+    )
+    assert playback_calls["n"] == 1, (
+        f"turn 2 playback must run exactly once; got {playback_calls['n']}"
+    )
+
+
+async def test_voice_mode_normal_path_first_chunk_opens_gate(monkeypatch, capsys):
+    """#113 (post-review fix 2): on the normal SPEAKING path, the
+    first-chunk gate opens and playback completes. This is the
+    counterpart to the THINKING-origin cancel tests: no press, no
+    cancel, first chunk is delivered to ``audio.playback``, playback
+    drains the chain, and the turn completes cleanly.
+
+    Observable guarantees: at least one non-empty chunk reaches
+    playback, the SPEAKING edge fires, and no BARGE_IN fires.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["hello"],
+        sentences=("Hi.",),
+        synth_result=(b"ab", b"cd"),
+    )
+
+    audible_chunks = {"n": 0}
+
+    async def _counting_playback(chunks, *_a, **_kw):
+        async for chunk in chunks:
+            if chunk:
+                audible_chunks["n"] += 1
+
+    monkeypatch.setattr("agent.audio.playback", _counting_playback)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "[barged in]" not in out, f"no press, no barge-in; stdout was:\n{out!r}"
+    assert "[no speech]" not in out
+
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    assert any(t == TurnState.SPEAKING for (_f, t, _trig) in edges), (
+        f"SPEAKING must fire on the normal path; edges={edges!r}"
+    )
+    assert not any(t == TurnState.BARGE_IN for (_f, t, _trig) in edges), (
+        f"no BARGE_IN on the normal path; edges={edges!r}"
+    )
+    # Gate opened on the SPEAKING decision: both chunks reach playback.
+    assert audible_chunks["n"] == 2, (
+        f"first-chunk gate must release once SPEAKING fires; got {audible_chunks['n']} chunks"
+    )
 
 
 async def test_voice_mode_sigint_stopped_drains_without_resume(monkeypatch, capsys):
