@@ -1407,6 +1407,38 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # SIGINT arriving earlier in Phase 5.
                         if parent_cancelled:
                             raise asyncio.CancelledError
+                    # #113 (post-review finding 1): the inner-finally
+                    # cleanup still ``await``s a handful of children
+                    # (``first_chunk_waiter``, ``barge_in_waiter_pre``,
+                    # ``press_watcher_task``, ``phase5_tasks``,
+                    # ``synth_iter.aclose``, ``sentence_iter.aclose``,
+                    # ``barge_in_mic.aclose``). A PRESSED delivered to
+                    # the pump during any of those awaits is consumed
+                    # by ``_watch_press_mid_turn`` before cancellation,
+                    # which writes ``"force"`` into ``barge_in_source``
+                    # and sets ``barge_in_event`` — but by then the
+                    # turn has already committed to no_reply or the
+                    # clean SPEAKING end above, so
+                    # ``_force_barge_in_this_turn`` stays False and
+                    # hold-to-talk can't resume. Honouring the press
+                    # here, AFTER the finally has drained every
+                    # ``await`` and the watcher is reaped, folds the
+                    # late press into the existing ``_drain_ptt_queue``
+                    # + ``resume_capture`` logic in the per-turn
+                    # finally below: no extra state transition and no
+                    # extra ``[barged in]`` print; just promote the
+                    # held state so the per-turn drain can observe it.
+                    # Guarded on ``not barged_in`` so the real BARGE_IN
+                    # path (which already set the flag inside the
+                    # inner try) is untouched, and on source=="force"
+                    # so a Flux-detected barge-in that happened to
+                    # also arm the event here doesn't get mis-tagged.
+                    if (
+                        not barged_in
+                        and machine.barge_in_event.is_set()
+                        and barge_in_source[0] == "force"
+                    ):
+                        _force_barge_in_this_turn = True
                     if no_reply:
                         # #87: LLM produced nothing speakable. Drop
                         # the pending Phase-4 user turn + continue

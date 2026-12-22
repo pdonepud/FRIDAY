@@ -3933,6 +3933,215 @@ async def test_voice_mode_thinking_press_empty_stream_takes_cancel(monkeypatch, 
     assert "[ptt] event stream ended at idle wait" in out
 
 
+async def test_voice_mode_press_consumed_during_cleanup_promotes_force_barge_in(
+    monkeypatch, capsys
+):
+    """#113 (post-review finding 1): a PRESSED consumed by
+    ``_watch_press_mid_turn`` DURING the inner finally's cleanup
+    awaits must still promote ``_force_barge_in_this_turn`` so
+    hold-to-talk resumes on the next turn.
+
+    The hoisted ``pressed`` check runs synchronously after
+    ``asyncio.wait`` returns; a press that arrives on the queue
+    AFTER that check (but before the inner finally finishes
+    draining its await-ing children) used to be consumed by the
+    watcher, set ``barge_in_event`` + ``source="force"``, and then
+    silently die with the turn — ``no_reply`` had already been
+    committed above and ``_force_barge_in_this_turn`` stayed False,
+    so ``_drain_ptt_queue`` ran with ``held=False`` and
+    ``resume_capture`` never fired.
+
+    The post-finally check added for finding 1 folds the late
+    press into the existing ``_force_barge_in_this_turn`` /
+    ``_drain_ptt_queue`` / ``resume_capture`` path: no extra
+    state transition, no duplicate BARGE_IN edge, no ``[barged in]``
+    print — just promotion of the held state.
+
+    Timing lever: an ``asyncio.wait`` shim detects the empty-stream
+    pre-roll shape (pre_done == {playback_task}; first_chunk_waiter
+    and barge_in_waiter_pre still pending) and schedules a
+    ``loop.call_soon`` that sets ``barge_in_event`` + writes
+    ``"force"`` into ``barge_in_source``. ``call_soon`` runs at the
+    next event-loop tick, which is the first ``await`` in the
+    empty-stream branch's cleanup (``await first_chunk_waiter`` or
+    any inner-finally await) — AFTER the sync hoisted ``pressed``
+    check has already evaluated ``False``. A ``_controlled_drain``
+    shim pins turn 1's drain to ``(held=True, pump_dead=False)`` so
+    the resume path is reachable deterministically — the shim-fired
+    event alone only flips ``_force_barge_in_this_turn``; the drain
+    still needs to report "key still held, pump alive" for
+    ``resume_capture`` to fire.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    seen: list[tuple[TurnState, TurnState, str, object]] = []
+    machine_slot: list[TurnStateMachine] = []
+
+    class _TappedMachine(TurnStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_change(lambda f, t, trig, p: seen.append((f, t, trig, p)))
+            machine_slot.append(self)
+
+    monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+    source_slot: list[list[str]] = []
+
+    import agent.loop as _loop
+
+    original_watch = _loop._watch_press_mid_turn
+
+    async def _recording_watch(queue, event, source):
+        source_slot.append(source)
+        await original_watch(queue, event, source)
+
+    monkeypatch.setattr("agent.loop._watch_press_mid_turn", _recording_watch)
+
+    original_wait = asyncio.wait
+    shim_fired = {"n": 0}
+
+    async def _press_during_cleanup_wait(futures, *args, **kwargs):
+        names = {getattr(f, "get_name", lambda: "")() for f in futures}
+        done, pending = await original_wait(futures, *args, **kwargs)
+        # Only inject once, on turn 1's pre-roll.
+        if "voice-loop-barge-in-waiter-pre" in names and shim_fired["n"] == 0:
+
+            def _by_name(target):
+                for f in futures:
+                    if getattr(f, "get_name", lambda: "")() == target:
+                        return f
+                return None
+
+            playback_task = _by_name("voice-loop-playback")
+            first_chunk = _by_name("voice-loop-first-chunk-waiter")
+            pre_waiter = _by_name("voice-loop-barge-in-waiter-pre")
+            if (
+                playback_task in done
+                and first_chunk not in done
+                and pre_waiter not in done
+                and machine_slot
+            ):
+
+                def _set_event_and_source() -> None:
+                    # Simulates what the real ``_watch_press_mid_turn``
+                    # would do if it consumed a PRESSED between the
+                    # sync hoisted check and the first inner-finally
+                    # await. Runs at the next event-loop tick thanks
+                    # to ``call_soon``, which is the next ``await``
+                    # in voice_loop — AFTER the hoisted check.
+                    if source_slot:
+                        source_slot[0][0] = "force"
+                    machine_slot[0].barge_in_event.set()
+
+                asyncio.get_running_loop().call_soon(_set_event_and_source)
+                shim_fired["n"] += 1
+        return (done, pending)
+
+    monkeypatch.setattr("asyncio.wait", _press_during_cleanup_wait)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1", "turn 2"],
+        sentences=("ok.",),
+        synth_result=(),  # turn 1 empty-stream
+    )
+
+    # Turn 2 non-empty so SPEAKING runs cleanly and the loop
+    # advances past the resumed capture to turn 3's pump sentinel.
+    synth_calls = {"n": 0}
+
+    def _varying_synthesize(text_chunks):
+        synth_calls["n"] += 1
+
+        async def _passthrough():
+            async for _ in text_chunks:
+                pass
+            if synth_calls["n"] >= 2:
+                yield b"audible"
+
+        return _passthrough()
+
+    monkeypatch.setattr("agent.tts.synthesize", _varying_synthesize)
+
+    # ``_install_108_voice_mocks`` doesn't mock ``audio.playback``,
+    # so the real PortAudio path would hang headless CI. Stub it
+    # with a plain async-for drain.
+    async def _fake_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _fake_playback)
+
+    # Shim the per-turn drain so turn 1 reports ``(held=True,
+    # pump_dead=False)`` deterministically — the finding 1 fix only
+    # flips ``_force_barge_in_this_turn``; ``resume_capture`` also
+    # needs the drain to say "held + alive".
+    original_drain = _loop._drain_ptt_queue
+    drain_calls = {"n": 0}
+
+    def _controlled_drain(ptt_queue, held):
+        drain_calls["n"] += 1
+        real_result = original_drain(ptt_queue, held)
+        if drain_calls["n"] == 1:
+            return (True, False)
+        return real_result
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _controlled_drain)
+
+    # Count stt.transcribe — proves turn 2 records without a fresh
+    # Phase-1 PRESSED. The hold-to-talk resume is the whole point.
+    import agent.stt as _stt
+
+    inner_transcribe = _stt.transcribe
+    stt_calls = {"n": 0}
+
+    async def _counting_transcribe(chunks, release):
+        stt_calls["n"] += 1
+        return await inner_transcribe(chunks, release)
+
+    monkeypatch.setattr("agent.stt.transcribe", _counting_transcribe)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+
+    # The empty-stream path still runs: ``[no reply]`` prints once
+    # for turn 1 because the press arrived AFTER the no_reply
+    # decision had already committed. The post-finally promotion
+    # does NOT roll back the empty-stream outcome — it only arms
+    # hold-to-talk for the next turn.
+    assert out.count("[no reply]") == 1, (
+        "turn 1's empty-stream outcome stands; the post-finally fix is additive. "
+        f"stdout was:\n{out!r}"
+    )
+    # No BARGE_IN edge: the finding 1 fix does NOT transition to
+    # BARGE_IN. It just promotes ``_force_barge_in_this_turn`` so
+    # the per-turn drain sees ``held=True``.
+    edges = [(f, t, trig) for (f, t, trig, _p) in seen]
+    barge_in_edges = [e for e in edges if e[1] == TurnState.BARGE_IN]
+    assert len(barge_in_edges) == 0, (
+        f"finding 1 must NOT add a BARGE_IN transition; saw {barge_in_edges!r}"
+    )
+    # And no duplicate ``[barged in]`` line either.
+    assert "[barged in]" not in out, f"finding 1 must NOT print [barged in]; stdout was:\n{out!r}"
+    # Hold-to-talk resume fired: turn 2 ran a second ``transcribe``
+    # without a fresh Phase-1 PRESSED. ``_fake_transcribe`` would
+    # IndexError on a third call so this assertion is tight at both
+    # ends.
+    assert stt_calls["n"] == 2, (
+        "turn 2 must transcribe via resume_capture after the post-finally "
+        f"promotion; saw {stt_calls['n']} calls."
+    )
+    # Pump sentinel cleanly ends the run on turn 3's Phase 1.
+    assert "[ptt] event stream ended at idle wait" in out
+
+
 async def test_voice_mode_thinking_press_preserves_pump_sentinel(monkeypatch, capsys):
     """#113 (test 6): the pump-dead sentinel is preserved through a
     THINKING-origin cancel. When the PTT iterator exhausts mid-turn,
