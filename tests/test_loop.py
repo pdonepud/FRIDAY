@@ -3841,12 +3841,22 @@ async def test_voice_mode_thinking_press_pops_user_turn(monkeypatch, capsys):
 async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, capsys):
     """#113 (post-review fix 1): a ``NetworkError`` raised from
     ``build_messages`` must not orphan the THINKING-entry press
-    watcher. Before fix 1, the watcher was spawned immediately
-    before the ``try:`` that wraps ``build_messages``. Moving the
-    spawn INSIDE the try makes the invariant structurally obvious:
-    any exception from ``build_messages`` (or any other pre-roll
-    setup) hits the inner finally, which reaps the watcher via the
-    ``not in phase5_tasks`` branch.
+    watcher. The inner ``finally`` at ``agent/loop.py:1217-end``
+    reaps ``press_watcher_task`` via the ``not in phase5_tasks``
+    cancel+await block — ``build_messages`` sits inside the
+    enclosing ``try:``, so the exception runs that ``finally``.
+
+    Honesty note: this test PASSES on both the pre-fix placement
+    (spawn immediately above the ``try:``) and the post-fix
+    placement (spawn inside the ``try:``), because today nothing
+    between the old spawn site and the ``try:`` line can raise (no
+    ``await``, no statements, only a comment). The fix is
+    defensive: moving the spawn inside the ``try:`` removes a
+    hidden precondition (no ``await`` between spawn and ``try:``)
+    rather than patching an active leak. What the test actually
+    proves: the inner finally's press-watcher cleanup fires on the
+    ``NetworkError`` error path, and turn 2's PRESSED reaches
+    Phase 1 normally (no double-press required, no cascade).
 
     Deterministic shape: build_messages raises on turn 1; a
     ``THINKING -> LISTENING`` observer fires an ``asyncio.Event`` so
@@ -3915,6 +3925,19 @@ async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, 
 
     monkeypatch.setattr("agent.audio.playback", _counting_playback)
 
+    # Capture every press-watcher task that voice_loop spawns so we
+    # can verify both were reaped by the inner finally.
+    watchers_captured: list[asyncio.Task] = []
+    original_create_task = asyncio.create_task
+
+    def _capturing_create_task(coro, *args, **kwargs):
+        task = original_create_task(coro, *args, **kwargs)
+        if kwargs.get("name") == "voice-loop-press-watcher":
+            watchers_captured.append(task)
+        return task
+
+    monkeypatch.setattr("asyncio.create_task", _capturing_create_task)
+
     exit_code = await _run_voice_until_done(timeout=5.0)
     assert exit_code == 2
     out = capsys.readouterr().out
@@ -3927,6 +3950,13 @@ async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, 
     assert playback_calls["n"] == 1, (
         f"turn 2 playback must run exactly once; got {playback_calls['n']}"
     )
+    # Both watchers (turn 1's reaped on the error path, turn 2's
+    # reaped at natural end of turn) must be done.
+    assert len(watchers_captured) == 2, (
+        f"two press watchers must be spawned; got {len(watchers_captured)}"
+    )
+    alive = [t for t in watchers_captured if not t.done()]
+    assert not alive, f"press watchers must all be reaped; alive: {alive!r}"
 
 
 async def test_voice_mode_normal_path_first_chunk_opens_gate(monkeypatch, capsys):

@@ -929,16 +929,19 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 machine.transition(TurnState.THINKING, trigger="loop")
                 try:
                     # #113 (post-review): spawn the press watcher
-                    # INSIDE the try so the inner finally reaps it
-                    # even if build_messages or any pre-roll setup
-                    # below raises — e.g. a CancelledError or
-                    # NetworkError from the context-assembly call
-                    # that would otherwise orphan the watcher and
-                    # let it consume the user's next PRESSED.
-                    # Original #113 spawn was between the THINKING
-                    # transition and the try, which only happens to
-                    # be safe today because there is no ``await``
-                    # between those two points (CodeRabbit note).
+                    # INSIDE the try so the same inner ``finally``
+                    # (``agent/loop.py:1174-end``) that reaps every
+                    # other pre-roll task structurally covers it too.
+                    # Today the "spawn above the try" placement also
+                    # reaps correctly on any exception from
+                    # ``build_messages`` or below: the exception
+                    # propagates through this ``try``'s ``finally``,
+                    # which runs the ``press_watcher_task not in
+                    # phase5_tasks`` cancel+await block. The fix is
+                    # therefore defensive — it removes a hidden
+                    # precondition (no ``await`` between the old
+                    # spawn site and ``try:``) rather than patching
+                    # an active leak.
                     press_watcher_task = asyncio.create_task(
                         _watch_press_mid_turn(
                             ptt_queue,
