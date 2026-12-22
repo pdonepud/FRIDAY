@@ -12,6 +12,7 @@ replaces ``_get_client`` entirely; the autouse
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
@@ -19,8 +20,17 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2
 import pytest
 from anthropic import RateLimitError
+from anthropic.types import TextBlock, ThinkingBlock, ToolUseBlock
 
 import agent.claude
+from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd
+from agent.tools import (
+    Tool,
+    ToolRegistry,
+    ToolResult,
+    ToolRoundInvariantError,
+    ToolSpec,
+)
 
 # ---------------------------------------------------------------------------
 # Fake infrastructure
@@ -833,3 +843,700 @@ async def test_classify_turn_for_memory_only_thinking_no_text_returns_none_and_w
     result = await agent.claude.classify_turn_for_memory("anything")
     assert result is None
     assert any("no text block" in rec.message for rec in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Bundle 5: stream_turn — #121 / ADR-0008 Decision 1
+#
+# Every test here builds on the conftest wrapper that gives
+# _mk_stream_ctx's inner a default `get_final_message` AsyncMock
+# returning end_turn + empty content. Tests that need a non-default
+# final message overwrite inner.get_final_message with their own
+# AsyncMock. Scripted multi-round responses come from `_script_rounds`.
+# ---------------------------------------------------------------------------
+
+
+def _final_message(*, stop_reason: str, content: list) -> MagicMock:
+    """Build a MagicMock standing in for ``ParsedMessage``.
+
+    Real SDK pydantic objects go in ``content`` so ``stream_turn``'s
+    verbatim-append path round-trips the same shape Anthropic's API
+    expects on continuation (thinking signature preserved, no
+    model_dump()-only fields injected).
+    """
+    msg = MagicMock(name="ParsedMessage")
+    msg.stop_reason = stop_reason
+    msg.content = content
+    return msg
+
+
+def _script_rounds(
+    mock_client: MagicMock,
+    rounds: list[tuple[list[str], str, list]],
+) -> list[MagicMock]:
+    """Script successive ``messages.stream()`` calls with ``rounds`` responses.
+
+    Each tuple: ``(text_deltas, stop_reason, final_content_blocks)``.
+    Returns the list of ctx mocks so individual tests can assert on
+    ``__aenter__`` / ``__aexit__`` call state per round.
+    """
+    ctxs: list[MagicMock] = []
+    for text_deltas, stop_reason, final_content in rounds:
+        ctx = _mk_stream_ctx(_aiter(text_deltas))
+        inner = ctx.__aenter__.return_value
+        inner.get_final_message = AsyncMock(
+            return_value=_final_message(stop_reason=stop_reason, content=final_content)
+        )
+        ctxs.append(ctx)
+    mock_client.messages.stream.side_effect = ctxs
+    return ctxs
+
+
+class _FakeTool:
+    """Minimal :class:`agent.tools.Tool`-shaped stub.
+
+    Dispatches to an async callable so tests can script per-tool
+    behavior (success, exception, sleep-then-cancel).
+    """
+
+    def __init__(self, spec: ToolSpec, run_impl) -> None:
+        self.spec = spec
+        self._run_impl = run_impl
+
+    async def run(self, inp):
+        return await self._run_impl(inp)
+
+
+def _fake_spec(name: str = "echo") -> ToolSpec:
+    return ToolSpec(
+        name=name,
+        description=f"fake tool {name}",
+        input_schema={"type": "object", "properties": {}},
+        timeout_s=5.0,
+        read_only=True,
+    )
+
+
+def _registry_with(tool_name: str, run_impl) -> ToolRegistry:
+    tool = _FakeTool(_fake_spec(tool_name), run_impl)
+    # Satisfy the Protocol type at import time (runtime check is
+    # structural; this is a mypy anchor for readers).
+    _: Tool = tool  # type: ignore[assignment]
+    del _
+    return ToolRegistry([tool], env={})
+
+
+async def _dispatch_ok(inp):
+    return ToolResult(content="ok")
+
+
+# --- No-registry parity ------------------------------------------------------
+
+
+async def test_stream_turn_no_registry_sends_today_shape(mock_claude_client):
+    """``stream_turn(..., registry=None)`` must not add ``tools`` or
+    ``tool_choice`` kwargs — the request is byte-for-byte what
+    ``stream_tokens`` was sending before #121. Parity guard."""
+    _script_rounds(mock_claude_client, [(["hi"], "end_turn", [])])
+
+    events: list = []
+    async for ev in agent.claude.stream_turn(
+        [{"role": "user", "content": "hi"}], "sys", registry=None
+    ):
+        events.append(ev)
+
+    assert events == [TextDelta("hi"), TurnEnd("end_turn")]
+    assert mock_claude_client.messages.stream.call_count == 1
+    kwargs = mock_claude_client.messages.stream.call_args.kwargs
+    assert set(kwargs.keys()) == {"model", "max_tokens", "system", "messages"}
+    assert "tools" not in kwargs
+    assert "tool_choice" not in kwargs
+
+
+async def test_stream_turn_empty_registry_sends_today_shape(mock_claude_client):
+    """An empty but non-None ``ToolRegistry`` behaves identically to
+    ``registry=None``."""
+    _script_rounds(mock_claude_client, [(["hi"], "end_turn", [])])
+    empty = ToolRegistry([], env={})
+
+    events: list = []
+    async for ev in agent.claude.stream_turn(
+        [{"role": "user", "content": "hi"}], "sys", registry=empty
+    ):
+        events.append(ev)
+
+    assert events == [TextDelta("hi"), TurnEnd("end_turn")]
+    kwargs = mock_claude_client.messages.stream.call_args.kwargs
+    assert "tools" not in kwargs
+    assert "tool_choice" not in kwargs
+
+
+# --- One / two / three tool rounds ------------------------------------------
+
+
+async def test_stream_turn_one_tool_round(mock_claude_client):
+    """Round 1 asks for a tool, round 2 answers in prose.
+
+    Asserts event order, tool_choice+disable_parallel on every
+    tool-bearing call, that the tool_result is stitched into the
+    round-2 request with the right tool_use_id, and that the
+    assistant content from round 1 appears verbatim.
+    """
+    use_block = ToolUseBlock(type="tool_use", id="toolu_abc", name="echo", input={"x": 1})
+    text_block = TextBlock(type="text", text="let me check", citations=None)
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["let me check"], "tool_use", [text_block, use_block]),
+            (["done"], "end_turn", []),
+        ],
+    )
+
+    reg = _registry_with("echo", _dispatch_ok)
+
+    events: list = []
+    async for ev in agent.claude.stream_turn(
+        [{"role": "user", "content": "ping"}], "sys", registry=reg
+    ):
+        events.append(ev)
+
+    assert events == [
+        TextDelta("let me check"),
+        ToolStarted("echo"),
+        ToolFinished("echo", False),
+        TextDelta("done"),
+        TurnEnd("end_turn"),
+    ]
+
+    assert mock_claude_client.messages.stream.call_count == 2
+    for call in mock_claude_client.messages.stream.call_args_list:
+        tc = call.kwargs["tool_choice"]
+        assert tc == {"type": "auto", "disable_parallel_tool_use": True}
+        assert "tools" in call.kwargs
+
+    # Round 2 request: assistant content verbatim + tool_result user message.
+    round_2_messages = mock_claude_client.messages.stream.call_args_list[1].kwargs["messages"]
+    assert round_2_messages[0] == {"role": "user", "content": "ping"}
+    assert round_2_messages[1]["role"] == "assistant"
+    assert round_2_messages[1]["content"] == [text_block, use_block]
+    assert round_2_messages[2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_abc",
+                "content": "ok",
+                "is_error": False,
+            }
+        ],
+    }
+
+
+async def test_stream_turn_two_tool_rounds(mock_claude_client):
+    use1 = ToolUseBlock(type="tool_use", id="toolu_1", name="echo", input={})
+    use2 = ToolUseBlock(type="tool_use", id="toolu_2", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["r1"], "tool_use", [use1]),
+            (["r2"], "tool_use", [use2]),
+            (["done"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    events: list = [
+        ev
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        )
+    ]
+
+    assert [type(e).__name__ for e in events] == [
+        "TextDelta",
+        "ToolStarted",
+        "ToolFinished",
+        "TextDelta",
+        "ToolStarted",
+        "ToolFinished",
+        "TextDelta",
+        "TurnEnd",
+    ]
+    assert mock_claude_client.messages.stream.call_count == 3
+    for call in mock_claude_client.messages.stream.call_args_list:
+        assert call.kwargs["tool_choice"] == {
+            "type": "auto",
+            "disable_parallel_tool_use": True,
+        }
+
+
+async def test_stream_turn_three_rounds_forces_tool_choice_none(
+    mock_claude_client,
+):
+    """After the 3rd ``tool_result``, the next call switches to
+    ``tool_choice={"type":"none"}`` with NO ``disable_parallel_tool_use``
+    field (SDK's ToolChoiceNoneParam has no such field)."""
+    u1 = ToolUseBlock(type="tool_use", id="toolu_1", name="echo", input={})
+    u2 = ToolUseBlock(type="tool_use", id="toolu_2", name="echo", input={})
+    u3 = ToolUseBlock(type="tool_use", id="toolu_3", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["r1"], "tool_use", [u1]),
+            (["r2"], "tool_use", [u2]),
+            (["r3"], "tool_use", [u3]),
+            (["final"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    events: list = [
+        ev
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        )
+    ]
+
+    assert events[-1] == TurnEnd("end_turn")
+    assert mock_claude_client.messages.stream.call_count == 4
+
+    final_call = mock_claude_client.messages.stream.call_args_list[3]
+    assert final_call.kwargs["tool_choice"] == {"type": "none"}
+    assert "tools" in final_call.kwargs  # still a tool-bearing call
+
+    for i in range(3):
+        call = mock_claude_client.messages.stream.call_args_list[i]
+        assert call.kwargs["tool_choice"] == {
+            "type": "auto",
+            "disable_parallel_tool_use": True,
+        }
+
+
+# --- Invariant errors --------------------------------------------------------
+
+
+async def test_stream_turn_invariant_tool_use_under_forced_none(
+    mock_claude_client,
+):
+    """A ``tool_use`` block on the forced ``tool_choice=none`` round
+    raises ``ToolRoundInvariantError``."""
+    u1 = ToolUseBlock(type="tool_use", id="toolu_1", name="echo", input={})
+    u2 = ToolUseBlock(type="tool_use", id="toolu_2", name="echo", input={})
+    u3 = ToolUseBlock(type="tool_use", id="toolu_3", name="echo", input={})
+    sneaky = ToolUseBlock(type="tool_use", id="toolu_4", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["r1"], "tool_use", [u1]),
+            (["r2"], "tool_use", [u2]),
+            (["r3"], "tool_use", [u3]),
+            (["r4"], "tool_use", [sneaky]),  # ← would be impossible per API
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    with pytest.raises(ToolRoundInvariantError, match="tool_choice='none'"):
+        async for _ in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        ):
+            pass
+
+
+async def test_stream_turn_invariant_tool_use_without_block(mock_claude_client):
+    """``stop_reason='tool_use'`` with no ``tool_use`` block in content
+    raises ``ToolRoundInvariantError``."""
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["weird"], "tool_use", []),  # ← missing tool_use block
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    with pytest.raises(ToolRoundInvariantError, match="no tool_use block"):
+        async for _ in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        ):
+            pass
+
+
+# --- stop_reason pass-through + WARNING --------------------------------------
+
+
+async def test_stream_turn_max_tokens_pass_through_logs_warning(mock_claude_client, caplog):
+    """``stop_reason='max_tokens'`` is forwarded verbatim in
+    ``TurnEnd`` and a WARNING tagged with the round index logs."""
+    import logging as _logging
+
+    caplog.set_level(_logging.WARNING, logger="agent.claude")
+    _script_rounds(mock_claude_client, [(["cut off"], "max_tokens", [])])
+
+    events = [
+        ev
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "long please"}], "sys", registry=None
+        )
+    ]
+
+    assert events[-1] == TurnEnd("max_tokens")
+    assert any(
+        "unexpected stop_reason='max_tokens'" in rec.message and "round 0" in rec.message
+        for rec in caplog.records
+    )
+
+
+# --- Tool error round-trip ---------------------------------------------------
+
+
+async def test_stream_turn_tool_error_is_relayed_as_tool_result(
+    mock_claude_client,
+):
+    """A ``ToolResult(is_error=True, ...)`` round-trips into the next
+    call's ``tool_result`` content block with ``is_error=True`` and
+    the same content string. ``ToolFinished`` carries ``is_error=True``."""
+    use_block = ToolUseBlock(type="tool_use", id="toolu_err", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["calling"], "tool_use", [use_block]),
+            (["sorry"], "end_turn", []),
+        ],
+    )
+
+    async def _dispatch_error(inp):
+        return ToolResult(is_error=True, content="Timed out after 5s")
+
+    reg = _registry_with("echo", _dispatch_error)
+
+    events = [
+        ev
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        )
+    ]
+
+    assert ToolFinished("echo", True) in events
+    round_2_messages = mock_claude_client.messages.stream.call_args_list[1].kwargs["messages"]
+    assert round_2_messages[-1] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_err",
+                "content": "Timed out after 5s",
+                "is_error": True,
+            }
+        ],
+    }
+
+
+# --- Assistant content verbatim ---------------------------------------------
+
+
+async def test_stream_turn_appends_assistant_content_verbatim(mock_claude_client):
+    """Thinking + text + tool_use blocks round-trip verbatim (same
+    objects, not model_dumped). Signatures and all."""
+    thinking = ThinkingBlock(type="thinking", thinking="need to check", signature="sig-xyz")
+    text = TextBlock(type="text", text="let me see", citations=None)
+    use = ToolUseBlock(type="tool_use", id="toolu_a", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["let me see"], "tool_use", [thinking, text, use]),
+            (["ok"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    async for _ in agent.claude.stream_turn(
+        [{"role": "user", "content": "q"}], "sys", registry=reg
+    ):
+        pass
+
+    round_2_assistant = mock_claude_client.messages.stream.call_args_list[1].kwargs["messages"][1]
+    assert round_2_assistant["role"] == "assistant"
+    # Identity-preserving: the same list contents, same object ids.
+    assert round_2_assistant["content"] == [thinking, text, use]
+    for sent, original in zip(round_2_assistant["content"], [thinking, text, use], strict=True):
+        assert sent is original
+
+
+# --- Caller's messages not mutated ------------------------------------------
+
+
+async def test_stream_turn_does_not_mutate_callers_messages(mock_claude_client):
+    use_block = ToolUseBlock(type="tool_use", id="toolu_x", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["r1"], "tool_use", [use_block]),
+            (["done"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    caller_messages = [{"role": "user", "content": "q"}]
+    before_id = id(caller_messages)
+    before_len = len(caller_messages)
+
+    async for _ in agent.claude.stream_turn(caller_messages, "sys", registry=reg):
+        pass
+
+    assert id(caller_messages) == before_id
+    assert len(caller_messages) == before_len
+    assert caller_messages == [{"role": "user", "content": "q"}]
+
+
+# --- NetworkError wrapping on any round -------------------------------------
+
+
+async def test_stream_turn_wraps_transport_error_on_later_round(
+    mock_claude_client,
+):
+    """Transport error on round 2 (after a successful tool round 1)
+    still surfaces as ``NetworkError`` — the wrap applies every round."""
+    use_block = ToolUseBlock(type="tool_use", id="toolu_a", name="echo", input={})
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    injected = httpx2.ReadError("peer dropped", request=req)
+
+    async def _dropping_iter() -> AsyncIterator[str]:
+        yield "about to fail..."
+        raise injected
+
+    # Round 1 success, round 2 drops.
+    ok_ctx = _mk_stream_ctx(_aiter(["calling"]))
+    ok_inner = ok_ctx.__aenter__.return_value
+    ok_inner.get_final_message = AsyncMock(
+        return_value=_final_message(stop_reason="tool_use", content=[use_block])
+    )
+
+    bad_ctx = _mk_stream_ctx(_dropping_iter())
+    mock_claude_client.messages.stream.side_effect = [ok_ctx, bad_ctx]
+
+    reg = _registry_with("echo", _dispatch_ok)
+
+    with pytest.raises(agent.claude.NetworkError) as exc_info:
+        async for _ in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        ):
+            pass
+
+    assert exc_info.value.__cause__ is injected
+
+
+# --- Cancellation -----------------------------------------------------------
+
+
+async def test_stream_turn_cancel_mid_text_stream(mock_claude_client):
+    """Cancel mid-``text_stream`` iteration propagates ``CancelledError``
+    and triggers the stream context's ``__aexit__``.
+
+    Uses the asyncio.wait-based fail-fast helper (NEVER
+    ``asyncio.wait_for(run())``, per decision #48 / CLAUDE.md).
+    """
+    hang = asyncio.Event()
+
+    async def _hang_iter() -> AsyncIterator[str]:
+        yield "first"
+        await hang.wait()
+        yield "unreachable"
+
+    ctx = _mk_stream_ctx(_hang_iter())
+    mock_claude_client.messages.stream.return_value = ctx
+
+    async def _run():
+        events = []
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=None
+        ):
+            events.append(ev)
+        return events
+
+    task = asyncio.create_task(_run())
+    # Give the generator a tick to start and yield the first delta.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+
+    done, pending = await asyncio.wait({task}, timeout=2.0)
+    assert not pending, "stream_turn did not tear down within the deadline"
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+    assert ctx.__aexit__.called
+
+
+async def test_stream_turn_cancel_mid_dispatch_sends_no_tool_result(
+    mock_claude_client,
+):
+    """Cancel mid-``registry.dispatch`` propagates ``CancelledError``;
+    no round-2 call is ever made (so no partial ``tool_result``).
+    """
+    use_block = ToolUseBlock(type="tool_use", id="toolu_x", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [
+            (["calling"], "tool_use", [use_block]),
+            # If a round 2 is ever attempted, this would be its ctx.
+            (["should-not-fire"], "end_turn", []),
+        ],
+    )
+
+    async def _hanging_dispatch(inp):
+        await asyncio.Event().wait()
+        return ToolResult(content="unreachable")
+
+    reg = _registry_with("echo", _hanging_dispatch)
+
+    async def _run():
+        async for _ in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=reg
+        ):
+            pass
+
+    task = asyncio.create_task(_run())
+    # Let round 1 finish text + emit ToolStarted and enter dispatch.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    task.cancel()
+
+    done, pending = await asyncio.wait({task}, timeout=2.0)
+    assert not pending, "stream_turn did not tear down within the deadline"
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+    # Only round-1 call was made — no tool_result stitched, no round-2.
+    assert mock_claude_client.messages.stream.call_count == 1
+
+
+# --- stream_tokens parity assertion -----------------------------------------
+
+
+async def test_stream_tokens_still_sends_no_tools_kwargs(mock_claude_client):
+    """Byte-for-byte parity guard for the wrapper: ``stream_tokens``
+    must never add ``tools`` / ``tool_choice`` kwargs, even after
+    being rewritten on top of ``stream_turn`` in #121."""
+    ctx = _mk_stream_ctx(_aiter(["hi"]))
+    mock_claude_client.messages.stream.return_value = ctx
+
+    async for _ in agent.claude.stream_tokens([{"role": "user", "content": "q"}], "sys"):
+        pass
+
+    kwargs = mock_claude_client.messages.stream.call_args.kwargs
+    assert "tools" not in kwargs
+    assert "tool_choice" not in kwargs
+
+
+# --- Early-exit discipline (CodeRabbit round 2) -----------------------------
+
+
+async def test_stream_turn_early_exit_via_aclose_tears_down_current_round(
+    mock_claude_client,
+):
+    """Consumer stops early and calls ``.aclose()`` on the ``stream_turn``
+    generator: the current round's stream context ``__aexit__`` is
+    awaited, and no further ``messages.stream`` call is made. Guards
+    the round-2 docstring contract — ``break`` alone does not close;
+    an explicit ``aclose`` (or ``contextlib.aclosing``) does.
+    """
+    use_block = ToolUseBlock(type="tool_use", id="toolu_abc", name="echo", input={})
+    ctxs = _script_rounds(
+        mock_claude_client,
+        [
+            # Round 1: a text delta then a tool_use stop. If the
+            # consumer keeps iterating, dispatch runs and round 2
+            # fires. This test stops after the first TextDelta and
+            # closes — round 2 must NOT fire.
+            (["first"], "tool_use", [use_block]),
+            (["should-not-fire"], "end_turn", []),
+        ],
+    )
+    reg = _registry_with("echo", _dispatch_ok)
+
+    gen = agent.claude.stream_turn([{"role": "user", "content": "q"}], "sys", registry=reg)
+    first = await gen.__anext__()
+    assert isinstance(first, TextDelta) and first.text == "first"
+    await gen.aclose()
+
+    # Only round 1's stream context was entered; its __aexit__ ran.
+    assert ctxs[0].__aexit__.called
+    # And round 2 was never requested, so its ctx was never entered.
+    assert not ctxs[1].__aenter__.called
+    assert mock_claude_client.messages.stream.call_count == 1
+
+
+async def test_stream_tokens_aclose_propagates_into_inner_stream_turn(
+    mock_claude_client,
+):
+    """Closing ``stream_tokens`` early must propagate to the inner
+    ``stream_turn`` and trigger the round's stream-context
+    ``__aexit__``. Guards the wrapper's ``try/finally await
+    turn.aclose()`` discipline so it never leaks to GC.
+    """
+    ctx = _mk_stream_ctx(_aiter(["one", "two", "three"]))
+    mock_claude_client.messages.stream.return_value = ctx
+
+    gen = agent.claude.stream_tokens([{"role": "user", "content": "q"}], "sys")
+    first = await gen.__anext__()
+    assert first == "one"
+    await gen.aclose()
+
+    assert ctx.__aexit__.called
+
+
+async def test_stream_turn_aclosing_tears_down_when_consumer_awaits_own_work(
+    mock_claude_client,
+):
+    """CodeRabbit round 3: cancellation only unwinds the generator if
+    it lands while the consumer is awaiting ``__anext__``. If the
+    consumer is awaiting its own work (TTS, a timer, a UI event),
+    the generator stays suspended with the stream open — UNLESS the
+    consumer sits inside ``contextlib.aclosing``, in which case the
+    ``aclosing`` guard takes the ``CancelledError`` on the way out
+    and tears the generator down even though the cancel never
+    reached ``__anext__``.
+
+    This test models that: a scripted stream yields one TextDelta,
+    then the consumer waits on its own :class:`asyncio.Event` (not
+    the generator). The outer task is cancelled while the consumer
+    is parked on that event. After cancellation, the scripted
+    stream context's ``__aexit__`` must have been awaited.
+
+    Uses the ``asyncio.wait`` fail-fast helper, never
+    ``asyncio.wait_for(run())`` (decision #48).
+    """
+    import contextlib
+
+    ctx = _mk_stream_ctx(_aiter(["one", "two", "three"]))
+    mock_claude_client.messages.stream.return_value = ctx
+
+    consumer_parked = asyncio.Event()
+    consumer_own_work = asyncio.Event()  # never set; the task is cancelled
+
+    async def _run():
+        async with contextlib.aclosing(
+            agent.claude.stream_turn([{"role": "user", "content": "q"}], "sys", registry=None)
+        ) as events:
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    # Signal the outer task that we've received the
+                    # first event and are about to wait on OUR OWN
+                    # work — not on the generator's next event.
+                    consumer_parked.set()
+                    await consumer_own_work.wait()
+
+    task = asyncio.create_task(_run())
+    # Let the task run far enough to park on consumer_own_work.
+    await asyncio.wait_for(consumer_parked.wait(), timeout=2.0)
+    assert not ctx.__aexit__.called, (
+        "pre-condition: stream context is still open while consumer awaits own work"
+    )
+
+    task.cancel()
+    done, pending = await asyncio.wait({task}, timeout=2.0)
+    assert not pending, "consumer task did not tear down within the deadline"
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+
+    # aclosing took the CancelledError on the way out of its
+    # __aexit__ and closed stream_turn, which closed the inner
+    # async with client.messages.stream(...) — so ctx.__aexit__ ran.
+    assert ctx.__aexit__.called

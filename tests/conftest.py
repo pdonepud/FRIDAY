@@ -14,9 +14,55 @@ import os
 os.environ.setdefault("PYNPUT_BACKEND_KEYBOARD", "dummy")
 os.environ.setdefault("PYNPUT_BACKEND_MOUSE", "dummy")
 
-from unittest.mock import MagicMock  # noqa: E402
+from unittest.mock import AsyncMock, MagicMock  # noqa: E402
 
 import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _default_get_final_message_on_mk_stream_ctx(monkeypatch):
+    """Install a default ``get_final_message`` on every ``_mk_stream_ctx`` output.
+
+    Added in #121. ``agent.claude.stream_turn`` awaits
+    ``stream.get_final_message()`` after draining ``stream.text_stream``
+    to read the final message's ``stop_reason`` and (on tool rounds)
+    its ``content`` list. The pre-#121 test helper in
+    ``tests/test_claude.py`` built the inner stream mock with only
+    ``.text_stream`` set, so a bare await on ``get_final_message``
+    would fail on every existing streaming test.
+
+    Rather than touching any ``def test_*`` function body in
+    ``tests/test_claude.py`` (the parity proof for the seam PR is
+    exactly that every existing body stays byte-identical), this
+    fixture wraps ``test_claude._mk_stream_ctx`` with a transparent
+    augmentor: after the real helper builds the ``AsyncMessageStreamManager``
+    mock, we install an ``AsyncMock`` ``get_final_message`` on its inner
+    stream that returns a stub with ``stop_reason="end_turn"`` and
+    empty ``content``. New tests that need a different stop reason or
+    non-empty content overwrite ``inner.get_final_message`` with their
+    own ``AsyncMock``; the wrapper checks before installing so manual
+    overrides win.
+
+    Autouse so no test file needs to opt in.
+    """
+    try:
+        import tests.test_claude as _test_claude_module
+    except ImportError:
+        return
+
+    original_mk = _test_claude_module._mk_stream_ctx
+
+    def _wrapped_mk_stream_ctx(text_source):
+        ctx = original_mk(text_source)
+        inner = ctx.__aenter__.return_value
+        if not isinstance(getattr(inner, "get_final_message", None), AsyncMock):
+            stub = MagicMock(name="ParsedMessage (default end_turn)")
+            stub.content = []
+            stub.stop_reason = "end_turn"
+            inner.get_final_message = AsyncMock(return_value=stub)
+        return ctx
+
+    monkeypatch.setattr(_test_claude_module, "_mk_stream_ctx", _wrapped_mk_stream_ctx)
 
 
 @pytest.fixture(autouse=True)

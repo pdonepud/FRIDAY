@@ -32,12 +32,13 @@ mandatory finalization flush at generator close, not by the
 boundary regex).
 """
 
+import contextlib
 import json
 import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx2
 from anthropic import (
@@ -47,7 +48,17 @@ from anthropic import (
     RateLimitError,
 )
 
+from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd
 from agent.models import MODEL
+
+# agent.tools would complete a circular import at module load:
+#   agent.claude → agent.tools → agent.tools._registry → agent.context
+#   → agent.memory → agent.claude (classify_turn_for_memory at top level).
+# Imported lazily inside stream_turn and under TYPE_CHECKING for the
+# annotation. Does not relax ADR-0002's seam rule — agent.tools still
+# never imports from agent.claude.
+if TYPE_CHECKING:
+    from agent.tools import ToolRegistry
 
 __all__ = [
     "APIConnectionError",
@@ -58,6 +69,7 @@ __all__ = [
     "classify_turn_for_memory",
     "stream_sentences",
     "stream_tokens",
+    "stream_turn",
 ]
 
 _log = logging.getLogger("agent.claude")
@@ -81,6 +93,15 @@ class NetworkError(Exception):
 
 
 _MAX_TOKENS: int = 1024
+
+# ADR-0008 Decision 3: at most 3 tool executions per user turn. The
+# call made after the 3rd ``tool_result`` is received switches
+# ``tool_choice`` to ``{"type": "none"}`` and is still a *tool-bearing*
+# call (``tools=[...]`` is still sent — Claude needs to know what was
+# around to answer honestly) but no ``tool_use`` block can appear in
+# the response. TODO(#121-tuning): revisit after the first live tool
+# ships; see ADR-0008 "Tuning constants".
+_TOOL_ROUND_CAP: Final[int] = 3
 
 # #78 memory writer — classifier knobs. Smallest capable Claude per
 # ADR-0006 Implementation Notes (classifier model is deliberately
@@ -164,17 +185,259 @@ def _get_client() -> AsyncAnthropic:
     return _client
 
 
+async def stream_turn(
+    messages: list[dict],
+    system: str,
+    registry: "ToolRegistry | None" = None,
+) -> AsyncIterator[TextDelta | ToolStarted | ToolFinished | TurnEnd]:
+    """Async event stream for one FRIDAY turn, with optional tool loop.
+
+    Owns the entire Anthropic tool-use control flow (ADR-0008
+    Decision 1). When Claude emits a ``tool_use`` block, this
+    coroutine calls ``registry.dispatch(name, input)`` itself,
+    stitches the result into the next ``client.messages.create`` call
+    as a ``tool_result`` block, and surfaces events to the caller as
+    notifications only.
+
+    Yielded events (in order per round):
+
+    * :class:`~agent.events.TextDelta` — for each ``text_delta`` SSE
+      event, in arrival order. Forwarded verbatim from the SDK's
+      ``stream.text_stream`` iterator so this path is byte-identical
+      to :func:`stream_tokens` under ``registry=None``.
+    * :class:`~agent.events.ToolStarted` — right before
+      ``registry.dispatch`` is awaited.
+    * :class:`~agent.events.ToolFinished` — immediately after
+      ``registry.dispatch`` returns.
+    * :class:`~agent.events.TurnEnd` — terminal; carries the API's
+      actual ``stop_reason`` for the final round, forwarded unchanged.
+
+    Round-cap behavior (ADR-0008 Decision 3): at most
+    :data:`_TOOL_ROUND_CAP` tool executions. Every tool-bearing call
+    sends ``tool_choice={"type":"auto","disable_parallel_tool_use":true}``
+    so at most one ``tool_use`` block arrives per response; the call
+    made after the 3rd ``tool_result`` switches to
+    ``tool_choice={"type":"none"}`` with no ``disable_parallel_tool_use``
+    field (the SDK's ``ToolChoiceNoneParam`` has no such field; see
+    ``site-packages/anthropic/types/tool_choice_none_param.py``).
+
+    Caller's ``messages`` list is **never mutated** — the loop works
+    on an internal copy.
+
+    When ``registry`` is ``None`` or empty, no ``tools`` /
+    ``tool_choice`` kwargs are sent — the request is byte-for-byte
+    identical to what :func:`stream_tokens` sent before Tier 5.
+    :func:`stream_tokens` and :func:`stream_sentences` are now thin
+    wrappers over this generator.
+
+    ## Caller contract
+
+    * **Consumers must drain events promptly.** This is an async
+      generator: the seam advances only when the next event is
+      requested, the same back-pressure contract :func:`stream_tokens`
+      already uses for text deltas. A caller that pauses between
+      :class:`~agent.events.ToolStarted` and the next
+      ``__anext__`` delays the turn by exactly that pause — tool
+      dispatch itself does not start until after
+      :class:`~agent.events.ToolStarted` has been yielded *and* the
+      caller has asked for the next event. There is no background
+      task doing work behind the caller's back.
+    * **Always consume via ``contextlib.aclosing``.** The one rule.
+      Wrap every call like this —
+
+      .. code-block:: python
+
+          async with contextlib.aclosing(
+              stream_turn(messages, system, registry)
+          ) as events:
+              async for event in events:
+                  ...
+
+      — or an equivalent ``try/finally`` that awaits ``.aclose()``
+      on the generator in the ``finally`` block. The ``aclosing``
+      guard then owns tear-down on every exit path: normal
+      completion, ``break``, an exception raised by the consumer,
+      and :class:`asyncio.CancelledError` at any point — including
+      cancellation that lands while the consumer is awaiting its
+      own work (TTS, UI, a timer) rather than the next event.
+      Teardown closes the current round's
+      ``async with client.messages.stream(...)`` and **discards any
+      pending** :class:`agent.tools.ToolResult` **by design**
+      (ADR-0008 Decision 7): nothing stitches a partial
+      ``tool_result`` back to the model, no round is retried, no
+      state is recovered. The whole turn ends.
+
+      Without this guard the generator can stay suspended with the
+      stream still open — a bare ``break`` never closes it, and a
+      cancellation that lands while the consumer is awaiting its
+      own work only reaches the generator if the consumer happens
+      to be inside ``__anext__`` at that instant; otherwise cleanup
+      is deferred to garbage collection, which can run on another
+      event loop or not promptly at all. No other automatic-cleanup
+      promise is made.
+
+      :func:`stream_tokens` and :func:`stream_sentences` consume
+      :func:`stream_turn` inside ``contextlib.aclosing`` themselves,
+      so the voice- and text-loop call sites remain unchanged.
+    * **Notification-only events.** :class:`~agent.events.ToolStarted`
+      and :class:`~agent.events.ToolFinished` are strictly
+      informational — for logging, metrics, and the loop-wiring
+      SPEAKING → THINKING edge in #122. Callers cannot refuse,
+      redirect, or substitute a result; the seam owns dispatch end
+      to end.
+
+    Args:
+        messages: conversation so far, Anthropic message format. Not
+            mutated.
+        system: system prompt string.
+        registry: optional :class:`agent.tools.ToolRegistry`. ``None``
+            or an empty registry disables the tool loop entirely.
+
+    Yields:
+        :class:`~agent.events.TextDelta` / :class:`~agent.events.ToolStarted`
+        / :class:`~agent.events.ToolFinished` / :class:`~agent.events.TurnEnd`.
+
+    Raises:
+        anthropic.AuthenticationError: bad or missing API key.
+        anthropic.RateLimitError: quota exhausted.
+        anthropic.APIConnectionError: network problem reaching the API.
+        NetworkError: mid-stream ``httpx2.TransportError`` on any
+            round (see :class:`NetworkError`).
+        agent.tools.ToolRoundInvariantError: an impossible state —
+            a ``tool_use`` block appeared under
+            ``tool_choice={"type":"none"}``, or ``stop_reason`` was
+            ``"tool_use"`` without a ``tool_use`` block in content.
+        asyncio.CancelledError: propagated unconditionally. Never
+            caught. The ``async with`` on the stream and dispatch's
+            own cancel-safety handle teardown; no partial
+            ``tool_result`` is ever stitched because the append
+            happens after ``dispatch`` returns.
+    """
+    client = _get_client()
+    rounds_messages: list[dict] = list(messages)
+    tools_active = registry is not None and len(registry.names()) > 0
+    tool_executions = 0
+    round_index = 0
+
+    while True:
+        kwargs: dict[str, Any] = {
+            "model": MODEL,
+            "max_tokens": _MAX_TOKENS,
+            "system": system,
+            "messages": rounds_messages,
+        }
+        if tools_active:
+            assert registry is not None  # narrow for the type checker
+            kwargs["tools"] = registry.spec_for_claude()
+            if tool_executions < _TOOL_ROUND_CAP:
+                kwargs["tool_choice"] = {
+                    "type": "auto",
+                    "disable_parallel_tool_use": True,
+                }
+            else:
+                # SDK's ToolChoiceNoneParam has only `type`; adding
+                # disable_parallel_tool_use here would be a type error.
+                kwargs["tool_choice"] = {"type": "none"}
+
+        try:
+            async with client.messages.stream(**kwargs) as stream:
+                async for text in stream.text_stream:
+                    yield TextDelta(text)
+                final = await stream.get_final_message()
+        except httpx2.TransportError as e:
+            # #55 D4: mid-stream SSE drops bubble out as raw httpx2.*
+            # types; the SDK's APIConnectionError wrap only runs at
+            # connect-time. Translate at the seam on EVERY round so
+            # agent.loop catches agent.claude.NetworkError regardless
+            # of which round dropped.
+            raise NetworkError(str(e)) from e
+
+        stop_reason = final.stop_reason
+        forced_no_tools = tools_active and tool_executions >= _TOOL_ROUND_CAP
+
+        if stop_reason not in ("end_turn", "tool_use"):
+            # Pass-through with a WARNING tagged by round number, on
+            # every round (not just the forced final one). Covers
+            # max_tokens, stop_sequence, and anything new.
+            _log.warning(
+                "unexpected stop_reason=%r on round %d; forwarding to caller",
+                stop_reason,
+                round_index,
+            )
+
+        if stop_reason != "tool_use":
+            yield TurnEnd(stop_reason)
+            return
+
+        # stop_reason == "tool_use". Defensive guards.
+        tool_block = next(
+            (b for b in final.content if getattr(b, "type", None) == "tool_use"),
+            None,
+        )
+        # Import lazily: agent.tools → agent.context → agent.memory
+        # → agent.claude would be a top-level cycle.
+        from agent.tools import ToolRoundInvariantError
+
+        if tool_block is None:
+            # The API spec says tool_use stop_reason implies a
+            # tool_use block in content. Treat the absence as the
+            # genuinely-impossible state ToolRoundInvariantError is
+            # reserved for.
+            raise ToolRoundInvariantError(
+                f"stop_reason='tool_use' on round {round_index} but no tool_use block in content"
+            )
+        if forced_no_tools:
+            # ADR-0008 Decision 3: the forced tool_choice=none round
+            # cannot produce a tool_use block per the Anthropic spec.
+            # If it does, raise rather than silently continue.
+            raise ToolRoundInvariantError(
+                f"tool_use block under tool_choice='none' on round {round_index}"
+            )
+        assert registry is not None  # tool_use implies tools_active implies registry
+
+        yield ToolStarted(tool_block.name)
+        # CancelledError here propagates through the generator
+        # without stitching a tool_result — nothing has been appended
+        # yet, so the loop tears cleanly and the whole turn ends.
+        result = await registry.dispatch(tool_block.name, tool_block.input or {})
+        yield ToolFinished(tool_block.name, result.is_error)
+
+        # Append the assistant's content verbatim — includes any
+        # thinking blocks (signature + content), the text blocks, and
+        # the tool_use block. Anthropic's continuation API expects
+        # the exact block list back. See the ToolUseBlock import at
+        # site-packages/anthropic/lib/streaming/_messages.py:10.
+        rounds_messages.append({"role": "assistant", "content": list(final.content)})
+        rounds_messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_block.id,
+                        "content": result.content,
+                        "is_error": result.is_error,
+                    }
+                ],
+            }
+        )
+
+        tool_executions += 1
+        round_index += 1
+
+
 async def stream_tokens(messages: list[dict], system: str) -> AsyncIterator[str]:
     """Async token-level stream of Claude's reply.
 
-    Yields text deltas as they arrive on the SSE stream. Chunk sizes
-    vary with the server's tokenization — typically 1-30 chars each.
-    Preserves the streaming-token-output contract that ADR-0003
-    §"Text mode preserved" locks in for ``--text`` mode.
+    Thin wrapper over :func:`stream_turn` with ``registry=None``. Preserves
+    the streaming-token-output contract that ADR-0003 §"Text mode preserved"
+    locks in for ``--text`` mode. Chunk sizes vary with the server's
+    tokenization — typically 1-30 chars each.
 
     Args:
         messages: full conversation so far in Anthropic message format
-            (list of {"role": "user"|"assistant", "content": str}).
+            (list of {"role": "user"|"assistant", "content": str}). Not
+            mutated.
         system: system prompt string.
 
     Yields:
@@ -185,25 +448,19 @@ async def stream_tokens(messages: list[dict], system: str) -> AsyncIterator[str]
         anthropic.AuthenticationError: bad or missing API key.
         anthropic.RateLimitError: quota exhausted.
         anthropic.APIConnectionError: network problem reaching the API.
+        NetworkError: mid-stream ``httpx2.TransportError`` wrap.
         anthropic.APIError: other API-side failures.
     """
-    client = _get_client()
-    try:
-        async with client.messages.stream(
-            model=MODEL,
-            max_tokens=_MAX_TOKENS,
-            system=system,
-            messages=messages,
-        ) as stream:
-            async for text in stream.text_stream:
-                yield text
-    except httpx2.TransportError as e:
-        # #55 D4: mid-stream SSE drops (TCP reset, DNS flap, read
-        # timeout, …) bubble out of the SDK as raw httpx2.* types —
-        # the SDK's APIConnectionError wrap only runs at connect-time.
-        # Translate at the seam so agent.loop can catch
-        # agent.claude.NetworkError without importing httpx2.
-        raise NetworkError(str(e)) from e
+    # Follow the stream_turn caller contract: always consume inside
+    # contextlib.aclosing so tear-down is owned on every exit path
+    # (normal completion, break, exception, CancelledError — including
+    # cancellation that lands while the consumer awaits its own work).
+    async with contextlib.aclosing(stream_turn(messages, system, registry=None)) as events:
+        async for event in events:
+            if isinstance(event, TextDelta):
+                yield event.text
+            # ToolStarted/ToolFinished never fire with registry=None;
+            # a stray TurnEnd is terminal and needs no caller action.
 
 
 async def _buffer_sentences(tokens: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -308,8 +565,11 @@ async def stream_sentences(messages: list[dict], system: str) -> AsyncIterator[s
         Sentence and clause chunks in order. Concatenating every
         chunk gives the complete reply text.
     """
-    tokens = stream_tokens(messages, system)
-    try:
+    # Follow the stream_turn caller contract: always consume inside
+    # contextlib.aclosing. The inner stream_tokens is itself an async
+    # generator wrapping stream_turn under aclosing, so a tear-down
+    # here chains cleanly through both layers down to the HTTP stream.
+    async with contextlib.aclosing(stream_tokens(messages, system)) as tokens:
         try:
             async for chunk in _buffer_sentences(tokens):
                 yield chunk
@@ -317,12 +577,10 @@ async def stream_sentences(messages: list[dict], system: str) -> AsyncIterator[s
             # #55 D4: mirror stream_tokens' translation here so a
             # drop that surfaces inside _buffer_sentences' iteration
             # (which drives tokens.__anext__) is caught at the seam.
-            # stream_tokens already wraps its own direct SSE
-            # iteration; this covers the case where the drop is
-            # observed by the sentence buffer's consumer side.
+            # stream_tokens / stream_turn already wrap their own
+            # direct SSE iteration; this covers the case where the
+            # drop is observed by the sentence buffer's consumer side.
             raise NetworkError(str(e)) from e
-    finally:
-        await tokens.aclose()
 
 
 @dataclass(frozen=True)
