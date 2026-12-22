@@ -19,7 +19,7 @@ ADRs are numbered sequentially starting at 0001. Filenames follow `NNNN-kebab-ca
 - [0002 — Model routing strategy](./0002-model-routing-strategy.md) — Accepted (deferred adoption)
 - [0003 — Voice architecture](./0003-voice-architecture.md) — Accepted
 - [0004 — TTS provider concrete choices](./0004-tts-provider-concrete-choices.md) — Accepted (refines 0003 §TTS)
-- [0005 — Barge-in via Flux StartOfTurn (with speculative EagerEndOfTurn / TurnResumed)](./0005-barge-in-via-flux-eager-end-of-turn.md) — Accepted (refines 0003 §voice-pipeline)
+- [0005 — Barge-in via Flux StartOfTurn (with speculative EagerEndOfTurn / TurnResumed)](./0005-barge-in-via-flux-eager-end-of-turn.md) — Accepted (refines 0003 §voice-pipeline; amended 2026-12-22 by #113 for THINKING-origin PTT-press cancel)
 - [0006 — Memory architecture](./0006-memory-architecture.md) — Accepted
 - [0007 — Context assembly and token budget](./0007-context-assembly.md) — Accepted (amended 2026-12-01 by ADR-0008 for tool-definition fixed cost)
 - [0008 — Tool architecture](./0008-tool-architecture.md) — Proposed (amended 2026-12-20 for commute mode)

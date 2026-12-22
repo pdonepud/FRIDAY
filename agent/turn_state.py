@@ -33,6 +33,12 @@ nothing else writes state.
 * ``THINKING → LISTENING`` (LLM produced nothing speakable — distinct
   from the empty-transcript short-circuit which never enters
   THINKING in the first place)
+* ``THINKING → BARGE_IN`` (#113: PTT PRESSED during the pre-audio
+  THINKING window cancels the in-flight LLM + TTS pre-roll immediately
+  instead of folding into a force barge-in at SPEAKING entry; the
+  press watcher sets ``barge_in_event`` before voice_loop fires this
+  transition, so ``transition()`` does NOT re-set the event on this
+  edge — see below)
 * ``SPEAKING → BARGE_IN``
 * ``SPEAKING → LISTENING`` (clean turn end)
 * ``BARGE_IN → LISTENING``
@@ -125,8 +131,9 @@ TRIGGERS: tuple[str, ...] = ("model", "manual", "loop", "vad", "flux", "force", 
 Observer = Callable[[TurnState, TurnState, str, Any], None]
 
 
-# Legal transition set, encoded exactly as #72 dictates. See module
-# docstring for the rationale on each edge.
+# Legal transition set, encoded exactly as #72 dictates (+ #113 for
+# the THINKING -> BARGE_IN edge). See module docstring for the
+# rationale on each edge.
 _LEGAL_TRANSITIONS: frozenset[tuple[TurnState, TurnState]] = frozenset(
     {
         (TurnState.IDLE, TurnState.LISTENING),
@@ -134,6 +141,12 @@ _LEGAL_TRANSITIONS: frozenset[tuple[TurnState, TurnState]] = frozenset(
         (TurnState.LISTENING, TurnState.IDLE),
         (TurnState.THINKING, TurnState.SPEAKING),
         (TurnState.THINKING, TurnState.LISTENING),
+        # #113: THINKING -> BARGE_IN — a PTT PRESSED during THINKING
+        # cancels the in-flight LLM + TTS pre-roll immediately. The
+        # press watcher sets ``barge_in_event`` before voice_loop
+        # fires this transition, so (unlike SPEAKING -> BARGE_IN)
+        # ``transition()`` does NOT re-set the event on this edge.
+        (TurnState.THINKING, TurnState.BARGE_IN),
         (TurnState.SPEAKING, TurnState.BARGE_IN),
         (TurnState.SPEAKING, TurnState.LISTENING),
         (TurnState.BARGE_IN, TurnState.LISTENING),
