@@ -12,6 +12,7 @@ replaces ``_get_client`` entirely; the autouse
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
@@ -19,8 +20,17 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2
 import pytest
 from anthropic import RateLimitError
+from anthropic.types import TextBlock, ThinkingBlock, ToolUseBlock
 
 import agent.claude
+from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd
+from agent.tools import (
+    Tool,
+    ToolRegistry,
+    ToolResult,
+    ToolRoundInvariantError,
+    ToolSpec,
+)
 
 # ---------------------------------------------------------------------------
 # Fake infrastructure
@@ -844,19 +854,6 @@ async def test_classify_turn_for_memory_only_thinking_no_text_returns_none_and_w
 # final message overwrite inner.get_final_message with their own
 # AsyncMock. Scripted multi-round responses come from `_script_rounds`.
 # ---------------------------------------------------------------------------
-
-import asyncio  # noqa: E402
-
-from anthropic.types import TextBlock, ThinkingBlock, ToolUseBlock  # noqa: E402
-
-from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd  # noqa: E402
-from agent.tools import (  # noqa: E402
-    Tool,
-    ToolRegistry,
-    ToolResult,
-    ToolRoundInvariantError,
-    ToolSpec,
-)
 
 
 def _final_message(*, stop_reason: str, content: list) -> MagicMock:
