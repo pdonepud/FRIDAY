@@ -780,6 +780,17 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
             # the finally always sees a bound name even if the inner
             # try exits before the SPEAKING-barged_in branch runs.
             _force_barge_in_this_turn: bool = False
+            # #113 (post-review finding 1b): pre-declare
+            # ``press_watcher_task`` so the per-turn finally can
+            # structurally reap it even on exit paths that never
+            # reach L993 (e.g. STT error in Phase 2 → ``continue``)
+            # or that raise before the L1045 nested try is entered
+            # (e.g. ``build_messages`` raising NetworkError). The
+            # inner finally at L1241 pairs with the L1045 nested
+            # try, NOT the outer L978 try — so it does not cover
+            # pre-nested-try Phase-5 exceptions. See the per-turn
+            # finally's reap below.
+            press_watcher_task: asyncio.Task[None] | None = None
             # --- Phase 1: idle wait for PRESSED --------------------
             if resume_capture:
                 # #108 C2 hold-to-talk: the previous turn's force
@@ -1265,24 +1276,59 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # the double-cleanup on the SPEAKING path
                         # where the drain loop below already handles
                         # it.
+                        #
+                        # #113 (post-review finding 2): the
+                        # THINKING-origin cancel path now runs
+                        # through this reap too, so convert the old
+                        # ``suppress(CancelledError, Exception)`` to
+                        # the ``_cancel_child`` + inline-await +
+                        # ``_parent_cancel_landed`` pattern so a
+                        # parent cancel landing on this await is
+                        # preserved and re-raised at the end of the
+                        # finally. ``suppress(Exception)`` wrapping
+                        # the ``try/except CancelledError`` keeps
+                        # the pre-fix defensive swallow for a
+                        # playback coroutine that raises a non-
+                        # CancelledError exception during teardown.
+                        # The inline-await rationale (coverage
+                        # tracer "trace-changed" warning when
+                        # awaiting through an async helper inside
+                        # a finally with an exception in flight)
+                        # applies here too.
                         if (
                             playback_task is not None
                             and not playback_task.done()
                             and playback_task not in phase5_tasks
                         ):
-                            playback_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await playback_task
+                            _before = _cancel_child(playback_task)
+                            with contextlib.suppress(Exception):
+                                try:
+                                    await playback_task
+                                except asyncio.CancelledError:
+                                    pass
+                            if _parent_cancel_landed(_before):
+                                parent_cancelled = True
                         # #87: first_chunk_waiter cleanup — guarded by
                         # ``is not None`` so an exception before its
                         # create_task doesn't trip, and ``not done()``
                         # so the empty-stream path (which already
                         # drained it inline) + the normal path (where
                         # it fired naturally) both avoid double-cancel.
+                        #
+                        # #113 (post-review finding 2): parent-cancel
+                        # preservation — same pattern as playback_task
+                        # above; ``first_chunk_event.wait()`` cannot
+                        # raise a non-CancelledError exception so
+                        # there is no ``suppress(Exception)`` wrapper
+                        # here.
                         if first_chunk_waiter is not None and not first_chunk_waiter.done():
-                            first_chunk_waiter.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
+                            _before = _cancel_child(first_chunk_waiter)
+                            try:
                                 await first_chunk_waiter
+                            except asyncio.CancelledError:
+                                pass
+                            if _parent_cancel_landed(_before):
+                                parent_cancelled = True
                         # #113: barge_in_waiter_pre cleanup. On the
                         # SPEAKING-entry branch it was already
                         # cancelled right after the SPEAKING
@@ -1572,6 +1618,45 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     watcher_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher_task
+                # #113 (post-review finding 1b): structural per-turn
+                # reap of ``press_watcher_task``. CodeRabbit flagged
+                # that the inner ``finally`` at ``agent/loop.py:1241``
+                # pairs with the NESTED ``try`` at ``agent/loop.py:1045``
+                # (both at col 20), not the outer ``try`` at
+                # ``agent/loop.py:978`` — so a Phase-5 exception raised
+                # BEFORE the nested try is entered (``build_messages``
+                # at L1007 is the one that matters: it can raise
+                # ``NetworkError`` after press_watcher_task is already
+                # spawned at L993) never runs the inner finally, and
+                # the press watcher stays blocked on
+                # ``ptt_queue.get()``. The per-turn finally always
+                # runs, so reaping here closes the gap uniformly.
+                # Idempotent: if the inner finally already reaped
+                # the watcher, ``done()`` is True and the cancel is
+                # a no-op. The ``_cancel_child`` + inline-await +
+                # ``_parent_cancel_landed`` pattern preserves a parent
+                # cancel landing on this await (re-raised at the end
+                # of the finally below). ``suppress(Exception)``
+                # wrapping the ``try/except CancelledError`` keeps
+                # the pre-fix defensive swallow for a watcher that
+                # raises a non-CancelledError exception (not possible
+                # today — ``_watch_press_mid_turn`` is not structured
+                # to raise — but preserved for parity with the inner
+                # finally's press-watcher reap at L1337-1348). The
+                # inline-await rationale (coverage tracer
+                # "trace-changed" warning when awaiting through an
+                # async helper inside a finally with an exception in
+                # flight) applies here too.
+                _per_turn_parent_cancelled = False
+                if press_watcher_task is not None and not press_watcher_task.done():
+                    _before = _cancel_child(press_watcher_task)
+                    with contextlib.suppress(Exception):
+                        try:
+                            await press_watcher_task
+                        except asyncio.CancelledError:
+                            pass
+                    if _parent_cancel_landed(_before):
+                        _per_turn_parent_cancelled = True
                 # #108 C1: single per-turn drain. One site covers
                 # every exit path — clean Phase 6, force barge-in,
                 # flux barge-in, SIGINT-stopped, no_reply, every
@@ -1597,6 +1682,15 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 resume_capture = (
                     _force_barge_in_this_turn and held_after_drain and not pump_dead_after_drain
                 )
+                # #113 (post-review finding 1b): re-raise the
+                # preserved parent cancel AFTER all per-turn cleanup
+                # (press-watcher reap, release-watcher reap, drain,
+                # resume_capture) has completed. Propagates through
+                # the outer teardown finally at L1646 so pump + PTT
+                # iterator still close cleanly, then surfaces to the
+                # caller like any other cancel.
+                if _per_turn_parent_cancelled:
+                    raise asyncio.CancelledError()
     finally:
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
