@@ -286,6 +286,62 @@ def test_barge_in_event_not_set_on_other_transitions() -> None:
     assert not sm.barge_in_event.is_set()
 
 
+# ---------------------------------------------------------------------------
+# #113: THINKING -> BARGE_IN
+# ---------------------------------------------------------------------------
+
+
+def test_thinking_to_barge_in_is_legal() -> None:
+    """#113: THINKING -> BARGE_IN is a legal edge (press during pre-audio
+    THINKING window cancels immediately). The matching reverse
+    SPEAKING -> THINKING (reserved for #122 tool-round support) must
+    still be rejected."""
+    assert (TurnState.THINKING, TurnState.BARGE_IN) in _LEGAL_TRANSITIONS
+    # SPEAKING -> THINKING is still illegal — #122 will add it when
+    # tool rounds introduce the in-turn stop-and-resume shape. The
+    # #113 edge is independent of that.
+    assert (TurnState.SPEAKING, TurnState.THINKING) not in _LEGAL_TRANSITIONS
+
+
+def test_thinking_to_barge_in_accepts_force_trigger() -> None:
+    """THINKING -> BARGE_IN accepts the ``"force"`` trigger with a
+    BargeInEvent(source="force") payload and notifies observers."""
+    from agent.events import BargeInEvent
+
+    sm = TurnStateMachine()
+    _walk_to(sm, TurnState.THINKING)
+    assert sm.current() == TurnState.THINKING
+
+    observer = MagicMock(name="obs-thinking-force-barge-in")
+    sm.on_change(observer)
+
+    payload = BargeInEvent(at=0.0, source="force", confidence=None)
+    accepted = sm.transition(TurnState.BARGE_IN, trigger="force", payload=payload)
+
+    assert accepted is True
+    assert sm.current() == TurnState.BARGE_IN
+    observer.assert_called_once_with(TurnState.THINKING, TurnState.BARGE_IN, "force", payload)
+
+
+def test_thinking_to_barge_in_does_not_re_set_barge_in_event() -> None:
+    """#113: on the THINKING -> BARGE_IN edge the press watcher has
+    already set ``barge_in_event`` before voice_loop fires the
+    transition. ``transition()`` MUST NOT re-set the event on this
+    edge: a re-set is harmless on a set Event, but asserting the
+    no-op protects the invariant that only ``SPEAKING -> BARGE_IN``
+    carries the set side-effect inside ``TurnStateMachine`` (the
+    other side of the event is voice_loop's responsibility on the
+    THINKING-origin cancel path).
+    """
+    sm = TurnStateMachine()
+    _walk_to(sm, TurnState.THINKING)
+    assert not sm.barge_in_event.is_set()
+
+    assert sm.transition(TurnState.BARGE_IN, trigger="force") is True
+    # The state-machine side did not touch the event.
+    assert not sm.barge_in_event.is_set()
+
+
 def test_speaking_entry_clears_barge_in_event_unconditionally() -> None:
     """The ``to == SPEAKING`` branch inside ``transition()`` MUST clear
     the event regardless of how it got set — e.g. a stale signal from
@@ -320,11 +376,13 @@ def test_transition_default_payload_is_none() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_legal_transition_set_has_eight_edges() -> None:
-    """The task spec enumerates exactly eight legal transitions. If this
-    count changes, either the spec moved or someone added an edge
-    without updating the ADR / issue — this test is the tripwire."""
-    assert len(_LEGAL_TRANSITIONS) == 8
+def test_legal_transition_set_has_nine_edges() -> None:
+    """The task spec enumerates eight legal transitions; #113 adds one
+    (THINKING -> BARGE_IN) for immediate PTT-press cancel during the
+    pre-audio THINKING window. If this count changes, either the spec
+    moved or someone added an edge without updating the ADR / issue —
+    this test is the tripwire."""
+    assert len(_LEGAL_TRANSITIONS) == 9
 
 
 def test_no_self_transitions_are_legal() -> None:

@@ -248,9 +248,58 @@ async def _tee(src: AsyncIterator[str], collect: list[str]) -> AsyncIterator[str
         yield chunk
 
 
+def _cancel_child(task: asyncio.Task) -> int:
+    """Snapshot the current task's cancelling count, then cancel ``task``.
+
+    #113 (post-review fix B): the inner finally in ``voice_loop``
+    cancels ``barge_in_waiter_pre`` and ``press_watcher_task`` under
+    the standard ``cancel() + await`` pattern. Wrapping that await
+    in ``contextlib.suppress(asyncio.CancelledError)`` would also
+    swallow a cancel aimed at ``voice_loop`` itself (SIGINT landing
+    while we are blocked on the child), silently absorbing the first
+    Ctrl+C so the user has to press it twice.
+
+    The caller writes the ``await`` inline (rather than through an
+    async helper) because awaiting through a helper coroutine while
+    an exception is in flight through this finally makes
+    ``coverage.py``'s tracer drop recording — the ``trace-changed``
+    warning in the ``pytrace`` core, silent gaps in the C-tracer.
+    Runtime behaviour is unaffected either way, but inlining the
+    await keeps the Phase-5 typed-exception handlers recorded in
+    coverage output.
+
+    Returns the pre-cancel ``cancelling()`` count for
+    :func:`_parent_cancel_landed` to compare against after the
+    inline ``await``.
+    """
+    current = asyncio.current_task()
+    before = current.cancelling() if current is not None else 0
+    if not task.done():
+        task.cancel()
+    return before
+
+
+def _parent_cancel_landed(before: int) -> bool:
+    """Return True iff the parent task's cancelling count grew past ``before``.
+
+    Companion to :func:`_cancel_child`. The caller runs the
+    ``await child`` between the two calls; a CancelledError raised
+    on that await is a child-only cancel (expected) and is caught
+    by the caller's ``except asyncio.CancelledError: pass``. A
+    growth in ``asyncio.current_task().cancelling()`` across the
+    pair means a cancel was aimed at the parent while it awaited
+    the child, so the caller ORs ``True`` into ``parent_cancelled``
+    and re-raises ``CancelledError`` once at the end of the finally.
+    """
+    current = asyncio.current_task()
+    after = current.cancelling() if current is not None else 0
+    return after > before
+
+
 async def _mark_first_chunk(
     src: AsyncIterator[bytes],
     first_chunk_event: asyncio.Event,
+    playback_gate: asyncio.Event,
 ) -> AsyncIterator[bytes]:
     """Pass PCM chunks through, setting ``first_chunk_event`` on the first chunk.
 
@@ -259,6 +308,18 @@ async def _mark_first_chunk(
     actually observes its first audio chunk — not when the lazy
     generator is merely wired up. Lifted to module scope (not a
     closure) to match ``_tee``'s pattern and avoid B023.
+
+    #113 (post-review): on the first non-empty chunk, this generator
+    SETS ``first_chunk_event`` and then AWAITS ``playback_gate``
+    before yielding that chunk downstream. ``voice_loop`` opens the
+    gate only after the SPEAKING-decision branch runs (no ``await``
+    between the pre-roll ``is_set()`` check and the gate set), so on
+    any THINKING-origin cancel path (pre-roll waiter wins, or the
+    boundary ``is_set()`` branch) the gate stays shut, ``playback_task``
+    is blocked here and cancelled by ``voice_loop``'s cleanup before
+    PortAudio ever buffers PCM — a zero-audio guarantee. Later chunks
+    are unaffected (the gate stays set for the rest of the turn).
+    Worst-case normal-path latency: one event-loop iteration.
     """
     first = True
     async for chunk in src:
@@ -269,6 +330,7 @@ async def _mark_first_chunk(
         if first and chunk:
             first_chunk_event.set()
             first = False
+            await playback_gate.wait()
         yield chunk
 
 
@@ -341,20 +403,24 @@ async def _watch_release(
         ptt_release.set()
 
 
-async def _watch_press_during_speaking(
+async def _watch_press_mid_turn(
     ptt_queue: asyncio.Queue[ptt.PTTEvent | None],
     barge_in_event: asyncio.Event,
     barge_in_source: list[str],
 ) -> None:
-    """Fire a ``"force"`` barge-in on PRESSED seen during SPEAKING (#108 C2).
+    """Fire a ``"force"`` barge-in on PRESSED seen during THINKING or SPEAKING (#108 C2 + #113).
 
-    Lives as a sibling task alongside ``playback_task``,
-    ``detect_task``, and ``barge_in_waiter`` during the SPEAKING
-    phase. On the first ``PTTEvent.PRESSED`` it reads from
-    ``ptt_queue``, writes ``"force"`` into ``barge_in_source[0]`` then
-    sets ``barge_in_event`` — reusing the Flux-path signal so the
-    existing ``SPEAKING -> BARGE_IN`` race in ``voice_loop`` resolves
-    identically regardless of which trigger fired.
+    Lives for the duration of Phase 5 — spawned at THINKING entry so a
+    PRESSED during the pre-audio pause cancels immediately (#113)
+    rather than folding into a force barge-in at SPEAKING entry, and
+    kept alive through SPEAKING as the sibling task that handles a
+    PRESSED landing while Lily is speaking (#108). On the first
+    ``PTTEvent.PRESSED`` it reads from ``ptt_queue``, writes
+    ``"force"`` into ``barge_in_source[0]`` then sets ``barge_in_event``
+    — reusing the Flux-path signal so the existing ``SPEAKING ->
+    BARGE_IN`` race (and the pre-roll race added by #113) in
+    ``voice_loop`` resolves identically regardless of which trigger
+    fired.
 
     The source container is a one-slot mutable list (default
     ``["flux"]``); ``voice_loop`` reads the slot when constructing the
@@ -368,8 +434,9 @@ async def _watch_press_during_speaking(
     (orphan from a prior turn, or key-repeat edge after
     ``_drain_ptt_queue``).
 
-    The caller cancels this coroutine when leaving SPEAKING via the
-    ``phase5_tasks`` drain (``agent/loop.py`` per-turn ``finally``).
+    The caller cancels this coroutine when leaving Phase 5 via the
+    inner ``finally`` (pre-roll teardown block or ``phase5_tasks``
+    drain, whichever applies).
     """
     while True:
         event = await ptt_queue.get()
@@ -713,6 +780,17 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
             # the finally always sees a bound name even if the inner
             # try exits before the SPEAKING-barged_in branch runs.
             _force_barge_in_this_turn: bool = False
+            # #113 (post-review finding 1b): pre-declare
+            # ``press_watcher_task`` so the per-turn finally can
+            # structurally reap it even on exit paths that never
+            # reach L993 (e.g. STT error in Phase 2 → ``continue``)
+            # or that raise before the L1045 nested try is entered
+            # (e.g. ``build_messages`` raising NetworkError). The
+            # inner finally at L1241 pairs with the L1045 nested
+            # try, NOT the outer L978 try — so it does not cover
+            # pre-nested-try Phase-5 exceptions. See the per-turn
+            # finally's reap below.
+            press_watcher_task: asyncio.Task[None] | None = None
             # --- Phase 1: idle wait for PRESSED --------------------
             if resume_capture:
                 # #108 C2 hold-to-talk: the previous turn's force
@@ -817,30 +895,6 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
 
                 # --- Phase 5: Claude + TTS + playback --------------
                 collect: list[str] = []
-                # #72 commit 3: LISTENING -> THINKING at Phase 5
-                # entry (LLM call about to start). #72 commit 4
-                # (ADR-0005 Decision 4): THINKING -> SPEAKING spawns
-                # a sibling ``detect_barge_in`` task on the open mic;
-                # ``asyncio.wait`` races playback completion against
-                # the state-machine's ``barge_in_event``. SPEAKING ->
-                # LISTENING fires on clean end; SPEAKING ->
-                # BARGE_IN -> LISTENING on confirmed barge-in (TTS
-                # cancel per ADR-0005 Decision 3 —
-                # ``playback_task.cancel()`` tears down the PortAudio
-                # stream (#55) and the inner finally aclose()s
-                # synth_iter + sentence_iter (#71)). Error paths route back
-                # to LISTENING via _recover_to_listening_from_phase5.
-                #
-                # TODO(#72-echo): the barge-in detector currently
-                # relies on commit 2's confirmation window as the
-                # only echo-filter. Flux doesn't surface a per-event
-                # confidence we can gate on. Real-world testing with
-                # Lily's output into an open mic may show self-echo
-                # confirming spuriously; if so, file a follow-up to
-                # add a feature flag defaulting to the mic-closed
-                # behaviour (current pre-#72-commit-4) and ship the
-                # mic-open flip behind it when EC lands.
-                machine.transition(TurnState.THINKING, trigger="loop")
                 barged_in = False
                 # #87: on the empty-stream path (LLM produced nothing
                 # speakable) we take THINKING -> LISTENING directly,
@@ -856,17 +910,25 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 barge_in_mic = None
                 detect_task: asyncio.Task | None = None
                 barge_in_waiter: asyncio.Task | None = None
+                # #113: pre-roll barge_in waiter (vs. the SPEAKING-era
+                # ``barge_in_waiter`` created after turn_state clears
+                # the event on SPEAKING entry). Races against
+                # first_chunk_waiter + playback_task so a PRESSED
+                # during THINKING fires THINKING -> BARGE_IN before
+                # SPEAKING is even entered.
+                barge_in_waiter_pre: asyncio.Task | None = None
                 press_watcher_task: asyncio.Task | None = None
                 phase5_tasks: tuple[asyncio.Task, ...] = ()
                 first_chunk_waiter: asyncio.Task | None = None
                 # #108 C2: one-slot mutable source container. The
                 # Phase-5 press watcher writes "force" on a PTT PRESSED
-                # during SPEAKING before setting ``machine.barge_in_event``;
-                # the flux-path detector leaves the slot at its default
-                # "flux". voice_loop reads the slot at race resolution
-                # so the ``SPEAKING -> BARGE_IN`` transition and the
-                # ``BargeInEvent`` payload carry a trigger/source
-                # matching whichever sibling fired the shared event.
+                # during THINKING or SPEAKING before setting
+                # ``machine.barge_in_event``; the flux-path detector
+                # leaves the slot at its default "flux". voice_loop
+                # reads the slot at race resolution so the
+                # ``_ -> BARGE_IN`` transition and the ``BargeInEvent``
+                # payload carry a trigger/source matching whichever
+                # sibling fired the shared event.
                 barge_in_source: list[str] = ["flux"]
                 # CR #92 F2: pre-declare so the inner finally can
                 # cancel+await it on a SIGINT (or any exception)
@@ -883,7 +945,70 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 # deterministic" to deterministic now.
                 sentence_iter: AsyncIterator[str] | None = None
                 synth_iter: AsyncIterator[bytes] | None = None
+                # #113 (post-review): playback gate. ``_mark_first_chunk``
+                # awaits this before yielding the FIRST non-empty chunk
+                # to ``audio.playback``. ``voice_loop`` sets it only on
+                # the SPEAKING-decision branch (no ``await`` between the
+                # pre-roll ``is_set()`` check and the gate set), so on
+                # any THINKING-origin cancel path the chunk never
+                # reaches playback — zero audio ever buffered by
+                # PortAudio on a cancel.
+                playback_gate = asyncio.Event()
+                # #72 commit 3: LISTENING -> THINKING at Phase 5
+                # entry (LLM call about to start). #72 commit 4
+                # (ADR-0005 Decision 4): THINKING -> SPEAKING spawns
+                # a sibling ``detect_barge_in`` task on the open mic;
+                # ``asyncio.wait`` races playback completion against
+                # the state-machine's ``barge_in_event``. SPEAKING ->
+                # LISTENING fires on clean end; SPEAKING ->
+                # BARGE_IN -> LISTENING on confirmed barge-in (TTS
+                # cancel per ADR-0005 Decision 3 —
+                # ``playback_task.cancel()`` tears down the PortAudio
+                # stream (#55) and the inner finally aclose()s
+                # synth_iter + sentence_iter (#71)). Error paths route back
+                # to LISTENING via _recover_to_listening_from_phase5.
+                #
+                # #113: clear ``barge_in_event`` at per-turn start so a
+                # stale set from the prior turn's BARGE_IN -> LISTENING
+                # (no clear on that edge today) does not immediately
+                # resolve the pre-roll race on this turn. The
+                # SPEAKING-entry clear in ``turn_state.py:211`` stays
+                # as an idempotent no-op.
+                #
+                # TODO(#72-echo): the barge-in detector currently
+                # relies on commit 2's confirmation window as the
+                # only echo-filter. Flux doesn't surface a per-event
+                # confidence we can gate on. Real-world testing with
+                # Lily's output into an open mic may show self-echo
+                # confirming spuriously; if so, file a follow-up to
+                # add a feature flag defaulting to the mic-closed
+                # behaviour (current pre-#72-commit-4) and ship the
+                # mic-open flip behind it when EC lands.
+                machine.barge_in_event.clear()
+                machine.transition(TurnState.THINKING, trigger="loop")
                 try:
+                    # #113 (post-review): spawn the press watcher
+                    # INSIDE the try so the same inner ``finally``
+                    # (``agent/loop.py:1174-end``) that reaps every
+                    # other pre-roll task structurally covers it too.
+                    # Today the "spawn above the try" placement also
+                    # reaps correctly on any exception from
+                    # ``build_messages`` or below: the exception
+                    # propagates through this ``try``'s ``finally``,
+                    # which runs the ``press_watcher_task not in
+                    # phase5_tasks`` cancel+await block. The fix is
+                    # therefore defensive — it removes a hidden
+                    # precondition (no ``await`` between the old
+                    # spawn site and ``try:``) rather than patching
+                    # an active leak.
+                    press_watcher_task = asyncio.create_task(
+                        _watch_press_mid_turn(
+                            ptt_queue,
+                            machine.barge_in_event,
+                            barge_in_source,
+                        ),
+                        name="voice-loop-press-watcher",
+                    )
                     # #79: context assembly builds the (system,
                     # messages) pair per ADR-0007 — memories retrieved
                     # + budget-pruned, buffer pruned chronologically,
@@ -909,7 +1034,7 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     # run during the pre-audio THINKING window"
                     # invariant.
                     first_chunk_event = asyncio.Event()
-                    wrapped_synth = _mark_first_chunk(synth_iter, first_chunk_event)
+                    wrapped_synth = _mark_first_chunk(synth_iter, first_chunk_event, playback_gate)
                     playback_task = asyncio.create_task(
                         audio.playback(wrapped_synth),
                         name="voice-loop-playback",
@@ -918,12 +1043,203 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         first_chunk_event.wait(),
                         name="voice-loop-first-chunk-waiter",
                     )
+                    # #113: pre-roll barge-in waiter. Races against
+                    # first_chunk_waiter + playback_task so a PRESSED
+                    # during THINKING (dequeued by press_watcher_task,
+                    # which set ``machine.barge_in_event``) resolves
+                    # the pre-roll with a THINKING-origin cancel
+                    # before SPEAKING is ever entered.
+                    barge_in_waiter_pre = asyncio.create_task(
+                        machine.barge_in_event.wait(),
+                        name="voice-loop-barge-in-waiter-pre",
+                    )
                     try:
                         pre_done, _pre_pending = await asyncio.wait(
-                            {first_chunk_waiter, playback_task},
+                            {first_chunk_waiter, playback_task, barge_in_waiter_pre},
                             return_when=asyncio.FIRST_COMPLETED,
                         )
-                        if first_chunk_waiter not in pre_done:
+                        # #113 (post-review fix A): hoist the press
+                        # check so it runs FIRST for every ``pre_done``
+                        # shape. ``pre_done`` can contain only
+                        # ``playback_task`` (empty-stream path) while
+                        # ``barge_in_event`` is already set — the
+                        # press watcher woke from playback's
+                        # completion callback and set the event
+                        # BEFORE ``asyncio.wait`` resumed ``voice_loop``
+                        # — and the old ``elif first_chunk_waiter``-
+                        # only ``is_set()`` check would then fall
+                        # through to the empty-stream ``[no reply]``
+                        # branch, consuming the press and leaving
+                        # ``_force_barge_in_this_turn`` False. The
+                        # same reachable-boundary story the inner
+                        # branch used to document for ``first_chunk_waiter``
+                        # applies to ``playback_task`` too. One
+                        # synchronous check at the top of the
+                        # decision block avoids both. No ``await``
+                        # between the ``await asyncio.wait(...)``
+                        # above and this check.
+                        pressed = barge_in_waiter_pre in pre_done or machine.barge_in_event.is_set()
+                        if pressed:
+                            # #113 R3 F1: a fatal playback exception
+                            # that finished in the same ``asyncio.wait``
+                            # wake-up as the press must not be masked
+                            # by the press outcome. Surface it so the
+                            # Phase-5 typed-exception handlers below
+                            # (TTSAuthError / TTSError / AudioPlaybackError
+                            # / NetworkError) get to recover or abort.
+                            # Only raise on a cleanly-completed exception
+                            # — a cancelled playback_task (e.g. a prior
+                            # iteration cancelled it) must stay a press,
+                            # and a still-pending playback_task is the
+                            # common case that continues as a press.
+                            if (
+                                playback_task.done()
+                                and not playback_task.cancelled()
+                                and playback_task.exception() is not None
+                            ):
+                                raise playback_task.exception()
+                            # THINKING-origin cancel — the press
+                            # watcher set barge_in_event while we
+                            # were still in the pre-audio THINKING
+                            # window (no audio ever buffered thanks
+                            # to the first-chunk gate). Take
+                            # THINKING -> BARGE_IN directly; SPEAKING
+                            # is never entered. The inner finally
+                            # drives aclose() on synth_iter +
+                            # sentence_iter so the TTS WebSocket and
+                            # the Anthropic httpx stream tear down
+                            # synchronously (per ADR-0005 Decision 3).
+                            barged_in = True
+                            src = barge_in_source[0]
+                            _force_barge_in_this_turn = src == "force"
+                            transcript_store.last_elapsed_text = "".join(collect)
+                            machine.transition(
+                                TurnState.BARGE_IN,
+                                trigger=src,
+                                payload=BargeInEvent(
+                                    at=asyncio.get_running_loop().time(),
+                                    source=src,
+                                    confidence=None,
+                                ),
+                            )
+                            if not playback_task.done():
+                                playback_task.cancel()
+                        elif first_chunk_waiter in pre_done:
+                            # First chunk observed WITHOUT a pending
+                            # press — Lily is actually about to make
+                            # sound. Transition for real and spawn
+                            # the mic + detector + fresh waiter.
+                            machine.transition(TurnState.SPEAKING, trigger="loop")
+                            # #113 (post-review): open the playback
+                            # gate here so ``_mark_first_chunk`` can
+                            # release the first chunk to
+                            # ``audio.playback``. The gate stays shut
+                            # on any THINKING-origin cancel path
+                            # above this point, so no PCM is ever
+                            # buffered by PortAudio before
+                            # ``voice_loop`` decides SPEAKING. No
+                            # ``await`` between the hoisted
+                            # ``pressed`` check and this set.
+                            playback_gate.set()
+                            # #113: cancel the pre-roll waiter AFTER
+                            # the SPEAKING transition fires.
+                            # turn_state's clear-on-SPEAKING has now
+                            # reset ``barge_in_event``, so
+                            # ``barge_in_waiter_pre`` will not
+                            # complete naturally (it was created
+                            # before the clear). A fresh
+                            # ``barge_in_waiter`` picks up any
+                            # post-SPEAKING ``set()``; leaving
+                            # ``barge_in_waiter_pre`` hanging would
+                            # spuriously fire on a later press and
+                            # double with the SPEAKING-era waiter.
+                            #
+                            # Post-review: we do NOT ``await`` the
+                            # cancelled task inside
+                            # ``contextlib.suppress(CancelledError)``
+                            # here — a cancel aimed at ``voice_loop``
+                            # itself (e.g. SIGINT) landing on that
+                            # ``await`` would be swallowed by the
+                            # suppress. The inner ``finally`` below
+                            # reaps the task via the inline
+                            # ``_cancel_child`` + ``await`` +
+                            # ``_parent_cancel_landed`` trio, which
+                            # re-raises a parent cancel after the
+                            # remaining cleanup has run.
+                            if not barge_in_waiter_pre.done():
+                                barge_in_waiter_pre.cancel()
+
+                            # Hoist the mic generator so we can
+                            # explicitly ``aclose()`` it in the
+                            # finally after cancelling the detector
+                            # task. ``async for`` inside ``_mic_pump``
+                            # does NOT call ``aclose()`` on
+                            # cancellation, so the ``RawInputStream``
+                            # held by ``audio.capture()`` would stay
+                            # open until the async generator's
+                            # finalization runs — unbounded delay on
+                            # Windows. Mirrors the ``ptt_iter.aclose()``
+                            # pattern in voice_loop's outer finally.
+                            barge_in_mic = audio.capture()
+                            detect_task = asyncio.create_task(
+                                stt.detect_barge_in(barge_in_mic, machine.barge_in_event),
+                                name="voice-loop-barge-in-detector",
+                            )
+                            barge_in_waiter = asyncio.create_task(
+                                machine.barge_in_event.wait(),
+                                name="voice-loop-barge-in-waiter",
+                            )
+                            # #108 C2: the Phase-5 press watcher was
+                            # spawned at THINKING entry (#113) and is
+                            # still alive. Include it in
+                            # ``phase5_tasks`` so the existing drain
+                            # handles it uniformly.
+                            phase5_tasks = (
+                                detect_task,
+                                playback_task,
+                                barge_in_waiter,
+                                press_watcher_task,
+                            )
+                            done, _pending = await asyncio.wait(
+                                {playback_task, barge_in_waiter},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if barge_in_waiter in done:
+                                # Barge-in: fire SPEAKING -> BARGE_IN
+                                # with the BargeInEvent payload
+                                # observers need (metrics, transcript
+                                # store). #108 C2 reads the source
+                                # slot the press watcher may have
+                                # written so trigger/source
+                                # distinguish PTT-press force from
+                                # Flux-detected voice barge-in.
+                                barged_in = True
+                                src = barge_in_source[0]
+                                _force_barge_in_this_turn = src == "force"
+                                transcript_store.last_elapsed_text = "".join(collect)
+                                machine.transition(
+                                    TurnState.BARGE_IN,
+                                    trigger=src,
+                                    payload=BargeInEvent(
+                                        at=asyncio.get_running_loop().time(),
+                                        source=src,
+                                        confidence=None,
+                                    ),
+                                )
+                                # Destructive cancel per ADR-0005
+                                # Decision 3.
+                                if not playback_task.done():
+                                    playback_task.cancel()
+                            else:
+                                # Clean playback end — surface any
+                                # error the playback task raised
+                                # (would be a Phase-5-handled
+                                # exception type).
+                                if playback_task.exception() is not None:
+                                    raise playback_task.exception()
+                                transcript_store.last_elapsed_text = "".join(collect)
+                                machine.transition(TurnState.LISTENING, trigger="loop")
+                        else:
                             # Empty-stream path: audio.playback
                             # consumed the whole synth iterator
                             # without observing a chunk, OR it
@@ -951,104 +1267,23 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                             # pre-#87 loop.py).
                             no_reply = True
                             machine.transition(TurnState.LISTENING, trigger="loop")
-                        else:
-                            # First chunk observed — Lily is actually
-                            # about to make sound. Transition for
-                            # real and spawn the mic + detector +
-                            # waiter.
-                            machine.transition(TurnState.SPEAKING, trigger="loop")
-
-                            # Hoist the mic generator so we can
-                            # explicitly ``aclose()`` it in the
-                            # finally after cancelling the detector
-                            # task. ``async for`` inside ``_mic_pump``
-                            # does NOT call ``aclose()`` on
-                            # cancellation, so the ``RawInputStream``
-                            # held by ``audio.capture()`` would stay
-                            # open until the async generator's
-                            # finalization runs — unbounded delay on
-                            # Windows. Mirrors the
-                            # ``ptt_iter.aclose()`` pattern in
-                            # voice_loop's outer finally.
-                            barge_in_mic = audio.capture()
-                            detect_task = asyncio.create_task(
-                                stt.detect_barge_in(barge_in_mic, machine.barge_in_event),
-                                name="voice-loop-barge-in-detector",
-                            )
-                            barge_in_waiter = asyncio.create_task(
-                                machine.barge_in_event.wait(),
-                                name="voice-loop-barge-in-waiter",
-                            )
-                            # #108 C2: Phase-5 sibling task that races
-                            # against ``playback_task`` / ``barge_in_waiter``
-                            # and sets ``machine.barge_in_event`` on a
-                            # PTT PRESSED during SPEAKING. Reuses the
-                            # existing barge_in_event so the race
-                            # resolution below is identical regardless
-                            # of flux vs force; ``barge_in_source``
-                            # records which sibling fired for the
-                            # BargeInEvent payload.
-                            press_watcher_task = asyncio.create_task(
-                                _watch_press_during_speaking(
-                                    ptt_queue,
-                                    machine.barge_in_event,
-                                    barge_in_source,
-                                ),
-                                name="voice-loop-press-watcher",
-                            )
-                            phase5_tasks = (
-                                detect_task,
-                                playback_task,
-                                barge_in_waiter,
-                                press_watcher_task,
-                            )
-                            done, _pending = await asyncio.wait(
-                                {playback_task, barge_in_waiter},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if barge_in_waiter in done:
-                                # Barge-in: fire SPEAKING -> BARGE_IN
-                                # with the BargeInEvent payload
-                                # observers need (metrics, transcript
-                                # store). #108 C2 reads the source
-                                # slot the press watcher may have
-                                # written so trigger/source distinguish
-                                # PTT-press force from Flux-detected
-                                # voice barge-in.
-                                barged_in = True
-                                src = barge_in_source[0]
-                                _force_barge_in_this_turn = src == "force"
-                                transcript_store.last_elapsed_text = "".join(collect)
-                                machine.transition(
-                                    TurnState.BARGE_IN,
-                                    trigger=src,
-                                    payload=BargeInEvent(
-                                        at=asyncio.get_running_loop().time(),
-                                        source=src,
-                                        confidence=None,
-                                    ),
-                                )
-                                # Destructive cancel per ADR-0005
-                                # Decision 3: cancelling playback_task
-                                # unwinds audio.playback's nested
-                                # finally (closes the PortAudio stream
-                                # per #55), and the inner finally
-                                # below drives the explicit aclose()
-                                # chain on synth_iter + sentence_iter
-                                # (closes the ElevenLabs WS + Anthropic
-                                # httpx stream).
-                                if not playback_task.done():
-                                    playback_task.cancel()
-                            else:
-                                # Clean playback end — surface any
-                                # error the playback task raised
-                                # (would be a Phase-5-handled
-                                # exception type).
-                                if playback_task.exception() is not None:
-                                    raise playback_task.exception()
-                                transcript_store.last_elapsed_text = "".join(collect)
-                                machine.transition(TurnState.LISTENING, trigger="loop")
                     finally:
+                        # #113 (post-review fix B): a cancel aimed at
+                        # ``voice_loop`` itself can land while we are
+                        # awaiting one of the children this finally
+                        # reaps. For the two sites this PR added
+                        # (``barge_in_waiter_pre`` and
+                        # ``press_watcher_task``) we snapshot
+                        # ``cancelling()`` via ``_cancel_child``,
+                        # await the child inline, and OR
+                        # ``_parent_cancel_landed`` into a flag.
+                        # All the remaining cleanup still runs
+                        # (playback_task, phase5_tasks drain,
+                        # synth_iter + sentence_iter aclose,
+                        # barge_in_mic.aclose); the flag is
+                        # re-raised as ``CancelledError`` at the
+                        # end of the finally.
+                        parent_cancelled = False
                         # CR #92 F2: pre-roll playback_task cleanup —
                         # on a SIGINT (or any exception) between
                         # ``playback_task = create_task(...)`` and
@@ -1059,24 +1294,122 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # the double-cleanup on the SPEAKING path
                         # where the drain loop below already handles
                         # it.
+                        #
+                        # #113 (post-review finding 2): the
+                        # THINKING-origin cancel path now runs
+                        # through this reap too, so convert the old
+                        # ``suppress(CancelledError, Exception)`` to
+                        # the ``_cancel_child`` + inline-await +
+                        # ``_parent_cancel_landed`` pattern so a
+                        # parent cancel landing on this await is
+                        # preserved and re-raised at the end of the
+                        # finally. ``suppress(Exception)`` wrapping
+                        # the ``try/except CancelledError`` keeps
+                        # the pre-fix defensive swallow for a
+                        # playback coroutine that raises a non-
+                        # CancelledError exception during teardown.
+                        # The inline-await rationale (coverage
+                        # tracer "trace-changed" warning when
+                        # awaiting through an async helper inside
+                        # a finally with an exception in flight)
+                        # applies here too.
                         if (
                             playback_task is not None
                             and not playback_task.done()
                             and playback_task not in phase5_tasks
                         ):
-                            playback_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await playback_task
+                            _before = _cancel_child(playback_task)
+                            with contextlib.suppress(Exception):
+                                try:
+                                    await playback_task
+                                except asyncio.CancelledError:
+                                    pass
+                            if _parent_cancel_landed(_before):
+                                parent_cancelled = True
                         # #87: first_chunk_waiter cleanup — guarded by
                         # ``is not None`` so an exception before its
                         # create_task doesn't trip, and ``not done()``
                         # so the empty-stream path (which already
                         # drained it inline) + the normal path (where
                         # it fired naturally) both avoid double-cancel.
+                        #
+                        # #113 (post-review finding 2): parent-cancel
+                        # preservation — same pattern as playback_task
+                        # above; ``first_chunk_event.wait()`` cannot
+                        # raise a non-CancelledError exception so
+                        # there is no ``suppress(Exception)`` wrapper
+                        # here.
                         if first_chunk_waiter is not None and not first_chunk_waiter.done():
-                            first_chunk_waiter.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
+                            _before = _cancel_child(first_chunk_waiter)
+                            try:
                                 await first_chunk_waiter
+                            except asyncio.CancelledError:
+                                pass
+                            if _parent_cancel_landed(_before):
+                                parent_cancelled = True
+                        # #113: barge_in_waiter_pre cleanup. On the
+                        # SPEAKING-entry branch it was already
+                        # cancelled right after the SPEAKING
+                        # transition; on the pre-roll THINKING-origin
+                        # cancel branch and on the empty-stream path
+                        # it is still bound to the task. ``is not
+                        # None`` + ``not done()`` guard covers all
+                        # three paths. ``_parent_cancel_landed``
+                        # reports whether a cancel aimed at
+                        # ``voice_loop`` landed on the ``await``
+                        # below — fix B's parent-cancel preservation.
+                        #
+                        # The ``await`` is inline on purpose: awaiting
+                        # through an async helper (a short-lived
+                        # earlier ``_cancel_and_reap`` coroutine
+                        # that bundled the cancel + await + flag
+                        # computation) while an exception is in
+                        # flight through this finally makes
+                        # ``coverage.py``'s C-tracer drop
+                        # recording for the rest of the function
+                        # body (``trace-changed`` warning in the
+                        # ``pytrace`` core), so the Phase-5 typed-
+                        # exception handlers below silently show up
+                        # as missing in coverage reports. Keeping
+                        # the await inline avoids that. Runtime
+                        # behaviour is unaffected either way.
+                        if barge_in_waiter_pre is not None and not barge_in_waiter_pre.done():
+                            _before = _cancel_child(barge_in_waiter_pre)
+                            try:
+                                await barge_in_waiter_pre
+                            except asyncio.CancelledError:
+                                pass
+                            if _parent_cancel_landed(_before):
+                                parent_cancelled = True
+                        # #113: press_watcher_task cleanup when it is
+                        # NOT already in phase5_tasks (i.e., SPEAKING
+                        # was never entered). The SPEAKING branch
+                        # includes it in phase5_tasks so the drain
+                        # loop below handles it uniformly; the
+                        # THINKING-origin pre-roll cancel path, the
+                        # boundary-race cancel path, and the
+                        # empty-stream path all leave it standalone.
+                        # The task either returned on PRESSED (done)
+                        # or is still awaiting the queue (cancel +
+                        # await). ``contextlib.suppress(Exception)``
+                        # keeps the pre-fix defensive swallow for a
+                        # watcher that raises a non-CancelledError
+                        # exception (not possible today — the walker
+                        # is not structured to raise), without a new
+                        # BLE001 ignore. The inline-await rationale
+                        # above applies here too.
+                        if (
+                            press_watcher_task is not None
+                            and press_watcher_task not in phase5_tasks
+                        ):
+                            with contextlib.suppress(Exception):
+                                _before = _cancel_child(press_watcher_task)
+                                try:
+                                    await press_watcher_task
+                                except asyncio.CancelledError:
+                                    pass
+                                if _parent_cancel_landed(_before):
+                                    parent_cancelled = True
                         # Drain phase5_tasks on the SPEAKING path.
                         # Empty-stream path leaves phase5_tasks as
                         # () so this loop is a no-op there. detect_task
@@ -1129,6 +1462,47 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         if barge_in_mic is not None:
                             with contextlib.suppress(Exception):
                                 await barge_in_mic.aclose()
+                        # #113 (post-review fix B): re-raise a parent
+                        # cancel that landed during one of the two
+                        # cleanup sites above, now that every other
+                        # finally step has completed. The outer
+                        # ``except asyncio.CancelledError`` handles
+                        # ``[stopped]`` + recovery as it would for a
+                        # SIGINT arriving earlier in Phase 5.
+                        if parent_cancelled:
+                            raise asyncio.CancelledError
+                    # #113 (post-review finding 1): the inner-finally
+                    # cleanup still ``await``s a handful of children
+                    # (``first_chunk_waiter``, ``barge_in_waiter_pre``,
+                    # ``press_watcher_task``, ``phase5_tasks``,
+                    # ``synth_iter.aclose``, ``sentence_iter.aclose``,
+                    # ``barge_in_mic.aclose``). A PRESSED delivered to
+                    # the pump during any of those awaits is consumed
+                    # by ``_watch_press_mid_turn`` before cancellation,
+                    # which writes ``"force"`` into ``barge_in_source``
+                    # and sets ``barge_in_event`` — but by then the
+                    # turn has already committed to no_reply or the
+                    # clean SPEAKING end above, so
+                    # ``_force_barge_in_this_turn`` stays False and
+                    # hold-to-talk can't resume. Honouring the press
+                    # here, AFTER the finally has drained every
+                    # ``await`` and the watcher is reaped, folds the
+                    # late press into the existing ``_drain_ptt_queue``
+                    # + ``resume_capture`` logic in the per-turn
+                    # finally below: no extra state transition and no
+                    # extra ``[barged in]`` print; just promote the
+                    # held state so the per-turn drain can observe it.
+                    # Guarded on ``not barged_in`` so the real BARGE_IN
+                    # path (which already set the flag inside the
+                    # inner try) is untouched, and on source=="force"
+                    # so a Flux-detected barge-in that happened to
+                    # also arm the event here doesn't get mis-tagged.
+                    if (
+                        not barged_in
+                        and machine.barge_in_event.is_set()
+                        and barge_in_source[0] == "force"
+                    ):
+                        _force_barge_in_this_turn = True
                     if no_reply:
                         # #87: LLM produced nothing speakable. Drop
                         # the pending Phase-4 user turn + continue
@@ -1183,6 +1557,18 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     print("\n[stopped]")
                     _recover_to_listening_from_phase5(machine)
                     buffer.pop_last()
+                    # #113 R3 F2: a force barge-in may already have set
+                    # ``_force_barge_in_this_turn`` before the stop
+                    # arrived (THINKING-origin or SPEAKING-origin).
+                    # Clearing it here keeps the per-turn drain from
+                    # promoting the handed-off held state to
+                    # ``resume_capture`` — the user pressed Ctrl+C
+                    # (or another cancel landed) so the next turn must
+                    # start from Phase 1, not skip it via hold-to-talk.
+                    # A completed force barge-in with NO cancel still
+                    # keeps the flag and resumes capture via the normal
+                    # ``continue`` out of the ``barged_in`` branch above.
+                    _force_barge_in_this_turn = False
                     continue
                 except AuthenticationError:
                     # #55 D6: name the env var so the user knows which
@@ -1262,6 +1648,45 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     watcher_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher_task
+                # #113 (post-review finding 1b): structural per-turn
+                # reap of ``press_watcher_task``. CodeRabbit flagged
+                # that the inner ``finally`` at ``agent/loop.py:1241``
+                # pairs with the NESTED ``try`` at ``agent/loop.py:1045``
+                # (both at col 20), not the outer ``try`` at
+                # ``agent/loop.py:978`` — so a Phase-5 exception raised
+                # BEFORE the nested try is entered (``build_messages``
+                # at L1007 is the one that matters: it can raise
+                # ``NetworkError`` after press_watcher_task is already
+                # spawned at L993) never runs the inner finally, and
+                # the press watcher stays blocked on
+                # ``ptt_queue.get()``. The per-turn finally always
+                # runs, so reaping here closes the gap uniformly.
+                # Idempotent: if the inner finally already reaped
+                # the watcher, ``done()`` is True and the cancel is
+                # a no-op. The ``_cancel_child`` + inline-await +
+                # ``_parent_cancel_landed`` pattern preserves a parent
+                # cancel landing on this await (re-raised at the end
+                # of the finally below). ``suppress(Exception)``
+                # wrapping the ``try/except CancelledError`` keeps
+                # the pre-fix defensive swallow for a watcher that
+                # raises a non-CancelledError exception (not possible
+                # today — ``_watch_press_mid_turn`` is not structured
+                # to raise — but preserved for parity with the inner
+                # finally's press-watcher reap at L1337-1348). The
+                # inline-await rationale (coverage tracer
+                # "trace-changed" warning when awaiting through an
+                # async helper inside a finally with an exception in
+                # flight) applies here too.
+                _per_turn_parent_cancelled = False
+                if press_watcher_task is not None and not press_watcher_task.done():
+                    _before = _cancel_child(press_watcher_task)
+                    with contextlib.suppress(Exception):
+                        try:
+                            await press_watcher_task
+                        except asyncio.CancelledError:
+                            pass
+                    if _parent_cancel_landed(_before):
+                        _per_turn_parent_cancelled = True
                 # #108 C1: single per-turn drain. One site covers
                 # every exit path — clean Phase 6, force barge-in,
                 # flux barge-in, SIGINT-stopped, no_reply, every
@@ -1287,6 +1712,15 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 resume_capture = (
                     _force_barge_in_this_turn and held_after_drain and not pump_dead_after_drain
                 )
+                # #113 (post-review finding 1b): re-raise the
+                # preserved parent cancel AFTER all per-turn cleanup
+                # (press-watcher reap, release-watcher reap, drain,
+                # resume_capture) has completed. Propagates through
+                # the outer teardown finally at L1646 so pump + PTT
+                # iterator still close cleanly, then surfaces to the
+                # caller like any other cancel.
+                if _per_turn_parent_cancelled:
+                    raise asyncio.CancelledError()
     finally:
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
