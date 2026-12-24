@@ -4289,50 +4289,49 @@ async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, 
     Either reap site alone is sufficient; this test fails only when
     BOTH are removed (falsification verified at commit time).
 
-    Shape: one-turn script (PRESSED, RELEASED, end-of-stream). Turn
-    1's ``build_messages`` raises; the Phase-5 ``except NetworkError``
-    handler prints ``[net]``, recovers to LISTENING, pops the user
-    turn, and ``continue``\\s. Next iteration's Phase 1 sees the pump
-    sentinel and returns 2. Observable guarantees:
+    CR R3 F3: ``done()`` alone is satisfied when the watcher returns
+    naturally on the pump sentinel (``_watch_press_mid_turn`` puts it
+    back and returns; ``task.cancelled()`` is False). Tightened:
 
-    * ``[net]`` prints once (recovery ran).
-    * ``press_watcher_task`` is ``done()`` after ``voice_loop``
-      returns — the reap fired. If both reap sites were removed, the
-      task would still be blocked on ``ptt_queue.get()``.
+    1. Script keeps the pump blocked past turn 1 with
+       ``("wait", end_test)`` so no sentinel can reach the queue
+       until the test fires it. The watcher cannot end by sentinel.
+    2. A wrapped watcher signals ``watcher_awaiting`` the moment it
+       is about to ``await ptt_queue.get()``. ``_flaky_build``
+       awaits that signal before raising, so the watcher is proven
+       to be blocked on ``ptt_queue.get()`` when ``NetworkError``
+       lands — the only path for the task to end is cancellation.
+    3. Assertion checks ``watchers_captured[0].cancelled()`` is True
+       BEFORE firing ``end_test``, so the sentinel race the earlier
+       test depended on can't mask a missing reap.
     """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
 
+    import agent.loop as _loop
     from agent.claude import NetworkError
 
     build_calls = {"n": 0}
+    watcher_awaiting = asyncio.Event()
+    end_test = asyncio.Event()
 
-    _install_108_voice_mocks(
-        monkeypatch,
-        ptt_script=[
-            ("yield", ptt.PTTEvent.PRESSED),
-            ("yield", ptt.PTTEvent.RELEASED),
-        ],
-        stt_results=["turn 1"],
-    )
+    # Wrap the real ``_watch_press_mid_turn`` so the test sees the
+    # moment it is about to block on ``ptt_queue.get()``. One
+    # scheduler cycle after this set, the ``await`` is live — enough
+    # of a barrier that cancelling the task is the only remaining
+    # way for it to end.
+    original_watcher = _loop._watch_press_mid_turn
 
-    async def _flaky_build(user, buffer, system):
-        build_calls["n"] += 1
-        raise NetworkError("build_messages crash on turn 1")
+    async def _instrumented_watcher(ptt_queue, barge_in_event, barge_in_source):
+        watcher_awaiting.set()
+        return await original_watcher(ptt_queue, barge_in_event, barge_in_source)
 
-    monkeypatch.setattr("agent.loop.build_messages", _flaky_build)
-
-    async def _fake_playback(chunks, *_a, **_kw):
-        async for _ in chunks:
-            pass
-
-    monkeypatch.setattr("agent.audio.playback", _fake_playback)
+    monkeypatch.setattr("agent.loop._watch_press_mid_turn", _instrumented_watcher)
 
     # Capture every press-watcher task the loop spawns so we can
-    # check it was reaped before ``voice_loop`` returned (i.e., not
-    # by an incidental teardown from pytest-asyncio's loop close
-    # that happens AFTER the test body).
+    # inspect ``.cancelled()`` on turn 1's watcher before the pump
+    # sentinel ever arrives in the queue.
     watchers_captured: list[asyncio.Task] = []
     original_create_task = asyncio.create_task
 
@@ -4344,25 +4343,104 @@ async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, 
 
     monkeypatch.setattr("asyncio.create_task", _capturing_create_task)
 
-    exit_code = await _run_voice_until_done(timeout=5.0)
-    assert exit_code == 2
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            # Pump blocks here through the assertion window — no
+            # sentinel can race the watcher's cancellation. End the
+            # test by firing ``end_test``.
+            ("wait", end_test),
+        ],
+        stt_results=["turn 1"],
+    )
+
+    async def _flaky_build(user, buffer, system):
+        build_calls["n"] += 1
+        # Prove the watcher is actually blocked on
+        # ``await ptt_queue.get()`` before the exception fires.
+        await asyncio.wait_for(watcher_awaiting.wait(), timeout=2.0)
+        # Let scheduler run so the watcher reaches the ``await``
+        # inside ``original_watcher``'s first ``queue.get()``.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        raise NetworkError("build_messages crash on turn 1")
+
+    monkeypatch.setattr("agent.loop.build_messages", _flaky_build)
+
+    async def _fake_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _fake_playback)
+
+    task = asyncio.create_task(_loop.run())
+    # Wait for turn 1's watcher to be spawned and reach its first
+    # await, then for the NetworkError recovery to complete — i.e.,
+    # for the watcher to be reaped by one of the two sites. We can
+    # detect "reaped" by awaiting the captured task directly: the
+    # per-turn (or inner) finally's ``_cancel_child`` + ``await``
+    # transitions it to CANCELLED.
+    await asyncio.wait_for(watcher_awaiting.wait(), timeout=2.0)
+    assert len(watchers_captured) == 1, (
+        f"one press watcher must be spawned (only turn 1 reaches Phase 5); "
+        f"got {len(watchers_captured)}"
+    )
+    watcher = watchers_captured[0]
+    # The reap awaits the watcher after cancelling it, so the task
+    # transitions to CANCELLED within a few scheduler cycles of
+    # ``_flaky_build`` raising.
+    try:
+        await asyncio.wait_for(asyncio.shield(_wait_task(watcher)), timeout=2.0)
+    except TimeoutError:
+        pass
+    # ASSERTION: watcher must be CANCELLED (not merely done), and
+    # it must have reached that state BEFORE any pump sentinel
+    # could race it. The pump is still blocked on ``end_test``, so
+    # the only exit path for the watcher is via a reap site.
+    assert watcher.cancelled(), (
+        f"turn 1 watcher must be CANCELLED by a reap site before the "
+        f"pump sentinel arrives; done={watcher.done()}, "
+        f"cancelled={watcher.cancelled()}. If both reap sites were "
+        f"removed, the watcher would still be blocked on ptt_queue.get() "
+        f"and this assertion would fail."
+    )
+
+    # Let the script terminate so turn 2's Phase 1 sees the pump
+    # sentinel and voice_loop returns 2.
+    end_test.set()
+    done, _pending = await asyncio.wait({task}, timeout=5.0)
+    if task not in done:
+        task.cancel()
+        with contextlib.suppress(Exception):
+            await task
+
     out = capsys.readouterr().out
+    assert task in done, f"voice_loop must finish; stdout:\n{out!r}"
+    assert task.result() == 2, (
+        f"voice_loop must exit 2 (pump sentinel after end_test); "
+        f"got {task.result()}, stdout:\n{out!r}"
+    )
     assert "[net]" in out, f"turn 1 error must print [net]; stdout was:\n{out!r}"
     assert "[barged in]" not in out, f"no barge-in on the error recovery; stdout was:\n{out!r}"
     assert build_calls["n"] == 1, (
         f"build_messages must be called once (turn 1 raises, turn 2 sees pump sentinel); "
         f"got {build_calls['n']}"
     )
-    assert len(watchers_captured) == 1, (
-        f"one press watcher must be spawned (only turn 1 reaches Phase 5); "
-        f"got {len(watchers_captured)}"
-    )
-    alive = [t for t in watchers_captured if not t.done()]
-    assert not alive, (
-        "press watcher must be reaped BEFORE voice_loop returns — if both the "
-        "inner-finally reap and the per-turn-finally reap were removed, the "
-        f"watcher would still block on ptt_queue.get(). alive: {alive!r}"
-    )
+
+
+async def _wait_task(task: asyncio.Task) -> None:
+    """Await ``task`` without propagating its exception/cancellation.
+
+    Used by the tightened watcher-reap test to block until the
+    captured watcher reaches a terminal state so the assertion can
+    inspect ``.cancelled()`` directly.
+    """
+    try:
+        await task
+    except BaseException:
+        pass
 
 
 async def test_voice_mode_normal_path_first_chunk_opens_gate(monkeypatch, capsys):
@@ -5498,4 +5576,211 @@ async def test_voice_mode_parent_cancel_in_per_turn_finally_propagates(monkeypat
     # Exercised the per-turn finally reap's helper.
     assert landed_calls["n"] >= 1, (
         f"per-turn finally must call _parent_cancel_landed; saw {landed_calls['n']}"
+    )
+
+
+async def test_voice_mode_fatal_playback_error_surfaces_over_press(monkeypatch, capsys):
+    """#113 R3 F1: a fatal playback exception (``TTSAuthError``) that
+    finished in the same ``asyncio.wait`` wake-up as a press MUST
+    surface to its Phase-5 handler (returning exit 2 with ``[auth]``)
+    rather than being masked by the ``if pressed:`` branch printing
+    ``[barged in]``.
+
+    Setup: a press_watcher stand-in sets ``barge_in_event`` +
+    ``barge_in_source[0] = "force"`` the moment it is spawned, so
+    the hoisted press check will see ``pressed = True`` regardless
+    of PTT timing. The synth raises ``TTSAuthError`` on its first
+    chunk — ``audio.playback`` iterates the chain and that exception
+    propagates, completing ``playback_task`` with it. Both tasks
+    resolve in the same pre-roll ``asyncio.wait`` wake-up.
+
+    Without the fix: the ``if pressed:`` branch sees ``barge_in_event``
+    set, prints ``[barged in]``, swallows the ``TTSAuthError``, and
+    the loop continues (eventually exits via some other path). With
+    the fix: the fatal-playback guard at the top of the branch raises
+    the exception, the ``except tts.TTSAuthError`` handler prints
+    ``[auth]`` and returns 2.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    # Replace the press watcher with one that sets the force signal
+    # the moment it runs — simulates a press that was already
+    # consumed on this turn before the pre-roll ``asyncio.wait``
+    # completes. Keeping the fake watcher alive until cancellation
+    # mirrors the real coroutine's lifecycle (reaped in the finally).
+    async def _instant_force_watcher(_ptt_queue, barge_in_event, barge_in_source):
+        barge_in_source[0] = "force"
+        barge_in_event.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise
+
+    monkeypatch.setattr("agent.loop._watch_press_mid_turn", _instant_force_watcher)
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=["turn 1"],
+        sentences=("hello.",),
+    )
+
+    # Synth that drains text_chunks then raises TTSAuthError — so
+    # ``playback_task`` (which is ``audio.playback(wrapped_synth)``)
+    # completes with the exception on its first iteration.
+    async def _auth_fail_synth(text_chunks):
+        async for _ in text_chunks:
+            pass
+        raise tts.TTSAuthError("fake auth fail")
+        if False:
+            yield b""
+
+    monkeypatch.setattr("agent.tts.synthesize", _auth_fail_synth)
+
+    async def _real_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _real_playback)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    out = capsys.readouterr().out
+    assert exit_code == 2, f"TTSAuthError must return 2 (fatal); got {exit_code}, stdout:\n{out!r}"
+    assert "[auth]" in out, f"TTSAuthError handler must print [auth]; stdout:\n{out!r}"
+    assert "[barged in]" not in out, (
+        f"press must not mask the fatal playback error; stdout:\n{out!r}"
+    )
+
+
+async def test_voice_mode_cancelled_error_after_force_barge_in_clears_resume(monkeypatch, capsys):
+    """#113 R3 F2: a ``CancelledError`` (user stop) landing during
+    inner-finally cleanup AFTER a force barge-in set
+    ``_force_barge_in_this_turn=True`` must not leave that flag set.
+    Otherwise the per-turn drain promotes ``held=True`` to
+    ``resume_capture=True`` and the next turn skips Phase 1, calling
+    ``transcribe`` even though the user stopped.
+
+    Setup: THINKING-origin force barge-in (press during pre-roll),
+    then a patched ``_parent_cancel_landed`` returns True on the
+    inner-finally's press_watcher_task reap so ``parent_cancelled``
+    is set and the inner finally re-raises ``CancelledError``.
+    The outer ``except asyncio.CancelledError`` handler prints
+    ``[stopped]``, the per-turn drain runs with the force flag
+    reset (WITH FIX), the next iteration's Phase 1 blocks on
+    ``ptt_queue.get()``, and the end-of-script sentinel lets
+    voice_loop exit with code 2.
+
+    Without the fix: ``_force_barge_in_this_turn`` stays True, the
+    drain returns ``(True, False)`` because the script's ``("wait",
+    end_test)`` keeps the queue empty, ``resume_capture = True``,
+    and the next iteration SKIPS Phase 1 and calls transcribe a
+    second time — this test asserts ``transcribe`` was called
+    exactly once.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    import agent.loop as _loop
+
+    # Patch _parent_cancel_landed to return True only during the
+    # press_watcher reap in the inner finally — this triggers the
+    # inner finally's ``raise asyncio.CancelledError`` after a force
+    # barge-in, routing control to the outer ``except
+    # CancelledError`` handler (the [stopped] path under test).
+    original_cancel_child = _loop._cancel_child
+    last_cancelled: list[str] = [""]
+
+    def _tracking_cancel_child(task):
+        last_cancelled[0] = task.get_name()
+        return original_cancel_child(task)
+
+    def _targeted_parent_cancel_landed(_before):
+        return last_cancelled[0] == "voice-loop-press-watcher"
+
+    monkeypatch.setattr("agent.loop._cancel_child", _tracking_cancel_child)
+    monkeypatch.setattr("agent.loop._parent_cancel_landed", _targeted_parent_cancel_landed)
+
+    stt_calls = {"n": 0}
+    trigger_press = asyncio.Event()
+    end_test = asyncio.Event()
+
+    async def _stt_with_press(*_a, **_kw):
+        stt_calls["n"] += 1
+        if stt_calls["n"] == 1:
+            trigger_press.set()
+        return "turn 1"
+
+    # ptt_script keeps the pump blocked at the end of turn 1 so no
+    # sentinel enters the queue until ``end_test`` fires. Otherwise
+    # the per-turn drain would see ``pump_dead=True`` and
+    # ``resume_capture`` would be False regardless of the flag — the
+    # finding only bites when the drain observes an empty queue +
+    # live pump.
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", trigger_press),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("wait", end_test),
+        ],
+        stt_results=[_stt_with_press],
+    )
+    monkeypatch.setattr("agent.stt.transcribe", _stt_with_press)
+
+    # Never-yielding synth keeps playback_task pending until the
+    # THINKING-press force barge-in cancels it — this is the same
+    # shape as the Finding-2 playback-reap test.
+    async def _never_sentenced():
+        if False:
+            yield ""
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("agent.loop.stream_sentences", lambda *a, **kw: _never_sentenced())
+
+    async def _never_synth(text_chunks):
+        async for _ in text_chunks:
+            pass
+        await asyncio.sleep(10)
+        if False:
+            yield b""
+
+    monkeypatch.setattr("agent.tts.synthesize", _never_synth)
+
+    async def _real_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _real_playback)
+
+    task = asyncio.create_task(_loop.run())
+    # Give turn 1 time to complete and turn 2's Phase 1 to settle
+    # on its wait. Without the fix, turn 2's resume_capture path
+    # would have already called transcribe a second time by now.
+    await asyncio.sleep(0.5)
+    observed_stt_calls = stt_calls["n"]
+
+    end_test.set()
+    done, _pending = await asyncio.wait({task}, timeout=5.0)
+    if task not in done:
+        task.cancel()
+        with contextlib.suppress(Exception):
+            await task
+
+    out = capsys.readouterr().out
+    assert task in done, f"voice_loop must finish within 5s; stdout:\n{out!r}"
+    assert task.result() == 2, (
+        f"voice_loop must exit 2 (pump sentinel); got {task.result()}, stdout:\n{out!r}"
+    )
+    assert "[stopped]" in out, f"[stopped] must print; stdout:\n{out!r}"
+    assert observed_stt_calls == 1, (
+        f"transcribe must be called ONCE (no resume_capture after [stopped]); "
+        f"got {observed_stt_calls}, stdout:\n{out!r}"
     )

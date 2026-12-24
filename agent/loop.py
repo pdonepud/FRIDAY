@@ -1080,6 +1080,24 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                         # above and this check.
                         pressed = barge_in_waiter_pre in pre_done or machine.barge_in_event.is_set()
                         if pressed:
+                            # #113 R3 F1: a fatal playback exception
+                            # that finished in the same ``asyncio.wait``
+                            # wake-up as the press must not be masked
+                            # by the press outcome. Surface it so the
+                            # Phase-5 typed-exception handlers below
+                            # (TTSAuthError / TTSError / AudioPlaybackError
+                            # / NetworkError) get to recover or abort.
+                            # Only raise on a cleanly-completed exception
+                            # — a cancelled playback_task (e.g. a prior
+                            # iteration cancelled it) must stay a press,
+                            # and a still-pending playback_task is the
+                            # common case that continues as a press.
+                            if (
+                                playback_task.done()
+                                and not playback_task.cancelled()
+                                and playback_task.exception() is not None
+                            ):
+                                raise playback_task.exception()
                             # THINKING-origin cancel — the press
                             # watcher set barge_in_event while we
                             # were still in the pre-audio THINKING
@@ -1539,6 +1557,18 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     print("\n[stopped]")
                     _recover_to_listening_from_phase5(machine)
                     buffer.pop_last()
+                    # #113 R3 F2: a force barge-in may already have set
+                    # ``_force_barge_in_this_turn`` before the stop
+                    # arrived (THINKING-origin or SPEAKING-origin).
+                    # Clearing it here keeps the per-turn drain from
+                    # promoting the handed-off held state to
+                    # ``resume_capture`` — the user pressed Ctrl+C
+                    # (or another cancel landed) so the next turn must
+                    # start from Phase 1, not skip it via hold-to-talk.
+                    # A completed force barge-in with NO cancel still
+                    # keeps the flag and resumes capture via the normal
+                    # ``continue`` out of the ``barged_in`` branch above.
+                    _force_barge_in_this_turn = False
                     continue
                 except AuthenticationError:
                     # #55 D6: name the env var so the user knows which
