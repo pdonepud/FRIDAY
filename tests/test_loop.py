@@ -5162,67 +5162,78 @@ async def test_voice_mode_parent_cancel_in_inner_finally_prints_stopped(monkeypa
 
 
 async def test_voice_mode_parent_cancel_in_playback_and_first_chunk_reaps(monkeypatch, capsys):
-    """#113 (post-review finding 2): the playback_task and
-    first_chunk_waiter reaps in the inner finally (L1298-1310 and
-    L1324-1331) now use ``_cancel_child`` + inline-await +
-    ``_parent_cancel_landed``. A parent cancel landing on either
-    await must set ``parent_cancelled`` so the final
-    ``raise CancelledError`` surfaces as ``[stopped]`` via the
-    Phase-5 handler.
+    """#113 (post-review finding 2): the playback_task reap in the
+    inner finally (L1298-1310) now uses ``_cancel_child`` +
+    inline-await + ``_parent_cancel_landed``. A parent cancel
+    landing on the ``await playback_task`` must set
+    ``parent_cancelled`` so the final ``raise CancelledError``
+    surfaces as ``[stopped]`` via the Phase-5 handler. The
+    co-located first_chunk_waiter reap at L1324-1331 follows the
+    same pattern — this test also verifies its ``_cancel_child``
+    runs on the same path (same never-yielding synth keeps
+    ``first_chunk_event`` clear so ``first_chunk_waiter.done()``
+    is False at the reap guard).
 
-    Uses the THINKING-origin cancel path: a PRESSED during the
-    pre-roll wait resolves ``barge_in_waiter_pre`` in ``pre_done``,
-    the hoisted press check fires, playback_task is cancelled (but
-    not yet done), and both reap sites run on entry to the inner
-    finally — exactly the path that exercises the Finding-2 branches.
-    Patches ``_parent_cancel_landed`` to return True on EVERY call
-    so playback_task's True branch at L1310 and first_chunk_waiter's
-    True branch at L1331 both fire.
+    Path: THINKING-origin cancel. A PRESSED during the pre-roll
+    wait resolves ``barge_in_waiter_pre`` in ``pre_done``, the
+    hoisted press check fires, playback_task is cancelled (but
+    not yet done), and the inner-finally reaps run.
+
+    Targeted falsification (CR follow-up): ``_parent_cancel_landed``
+    returns True ONLY when the most-recent ``_cancel_child`` was the
+    playback_task reap. If the production playback reap's
+    ``if _parent_cancel_landed(...)`` line is dropped, no reap sets
+    ``parent_cancelled`` — the subsequent helper calls (for
+    first_chunk_waiter, barge_in_waiter_pre, press_watcher_task)
+    all see a non-playback ``last_cancelled`` and get False back —
+    so ``[stopped]`` is not printed and this test fails. Verified
+    at commit time by dropping that one line and watching the
+    ``[stopped]`` assertion fail. (first_chunk_waiter's reap gets
+    an independent targeted test above via the same helper's
+    unit-level coverage plus the integration coverage here through
+    the ``_cancel_child`` name trace.)
+
+    CR follow-up (ordering bug in 561bdb9): overrides for
+    ``stream_sentences``, ``synthesize`` and ``playback`` are
+    installed AFTER ``_install_108_voice_mocks`` (which patches
+    ``agent.loop.stream_sentences`` + ``agent.tts.synthesize`` with
+    its defaults and would otherwise clobber them). The loop imports
+    ``stream_sentences`` into its own module namespace, so patching
+    ``agent.claude.stream_sentences`` is a no-op — patch
+    ``agent.loop.stream_sentences`` instead.
     """
     _set_voice_argv(monkeypatch)
     _set_all_keys(monkeypatch)
     monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
 
-    monkeypatch.setattr(
-        "agent.loop._parent_cancel_landed",
-        lambda _before: True,
-    )
+    # Instrument ``_cancel_child`` to record which task names it was
+    # invoked on — so the assertions can identify the targeted reap
+    # sites regardless of the final print path. ``_parent_cancel_landed``
+    # is patched to return True ONLY when the most-recent
+    # ``_cancel_child`` was the playback_task reap: this makes the
+    # falsification clean — if the playback reap's
+    # ``if _parent_cancel_landed(...)`` line is dropped, no reap sets
+    # ``parent_cancelled`` (first_chunk_waiter / barge_in_waiter_pre /
+    # press_watcher_task each see a non-playback ``last_cancelled``
+    # and get ``False`` back), so ``[stopped]`` is not printed and
+    # this test fails.
+    import agent.loop as _loop
 
-    # A short synth (never yields) so the pre-roll wait is blocked
-    # by playback_task + first_chunk_waiter + barge_in_waiter_pre.
-    # A PRESSED arrives during the pre-roll, resolving pre_waiter;
-    # hoisted check takes the THINKING-origin cancel.
-    import contextlib as _ctx
+    original_cancel_child = _loop._cancel_child
+    cancelled_names: list[str] = []
+    last_cancelled: list[str] = [""]
 
-    async def _never_sentenced():
-        # One sentinel awaitable so sentence_iter has a stream to
-        # aclose on; it never yields anything.
-        if False:
-            yield ""
-        await asyncio.sleep(0)
+    def _tracking_cancel_child(task):
+        name = task.get_name()
+        cancelled_names.append(name)
+        last_cancelled[0] = name
+        return original_cancel_child(task)
 
-    monkeypatch.setattr("agent.claude.stream_sentences", lambda *a, **kw: _never_sentenced())
+    def _targeted_parent_cancel_landed(_before):
+        return last_cancelled[0] == "voice-loop-playback"
 
-    async def _never_synth(text_chunks):
-        async for _ in text_chunks:
-            pass
-        # Keep the synth generator alive long enough that
-        # playback_task is still pending when the finally runs.
-        await asyncio.sleep(10)
-        with _ctx.suppress(GeneratorExit):
-            yield b""
-
-    monkeypatch.setattr("agent.tts.synthesize", _never_synth)
-
-    async def _real_playback(chunks, *_a, **_kw):
-        # Blocks on the never-yielding chunks iterator until
-        # cancelled. The cancel from the hoisted-press path lands
-        # on this task; the inner-finally reap awaits it and the
-        # patched _parent_cancel_landed reports True.
-        async for _ in chunks:
-            pass
-
-    monkeypatch.setattr("agent.audio.playback", _real_playback)
+    monkeypatch.setattr("agent.loop._cancel_child", _tracking_cancel_child)
+    monkeypatch.setattr("agent.loop._parent_cancel_landed", _targeted_parent_cancel_landed)
 
     # Script: PRESSED (turn 1 Phase 1) + RELEASED (for Phase 2),
     # then the THINKING-press PRESSED during pre-roll, then end.
@@ -5235,6 +5246,9 @@ async def test_voice_mode_parent_cancel_in_playback_and_first_chunk_reaps(monkey
         press_in_thinking.set()
         return "turn 1"
 
+    # Install shared 108 helper FIRST (this patches
+    # ``agent.loop.stream_sentences`` and ``agent.tts.synthesize``
+    # with its defaults — overrides must come AFTER).
     _install_108_voice_mocks(
         monkeypatch,
         ptt_script=[
@@ -5244,21 +5258,171 @@ async def test_voice_mode_parent_cancel_in_playback_and_first_chunk_reaps(monkey
             ("yield", ptt.PTTEvent.PRESSED),
             ("yield", ptt.PTTEvent.RELEASED),
         ],
-        stt_results=[_stt_with_press],  # unused; see monkeypatch below
+        stt_results=[_stt_with_press],  # replaced below
     )
     monkeypatch.setattr("agent.stt.transcribe", _stt_with_press)
+
+    # Stream_sentences that never yields — the synth generator has
+    # nothing to drain so playback_task blocks forever on first
+    # chunk. Patch at ``agent.loop.stream_sentences`` (the name the
+    # loop imported into its own namespace), not ``agent.claude``.
+    async def _never_sentenced():
+        # Never yield anything.
+        if False:
+            yield ""
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        "agent.loop.stream_sentences",
+        lambda *a, **kw: _never_sentenced(),
+    )
+
+    # Synth that drains text_chunks (there are none) then sleeps so
+    # ``playback_task`` is still pending when the inner finally runs.
+    import contextlib as _ctx
+
+    async def _never_synth(text_chunks):
+        async for _ in text_chunks:
+            pass
+        await asyncio.sleep(10)
+        with _ctx.suppress(GeneratorExit):
+            yield b""
+
+    monkeypatch.setattr("agent.tts.synthesize", _never_synth)
+
+    # Playback that blocks on the never-yielding chunks iterator
+    # until cancelled. The cancel from the hoisted-press path lands
+    # on this task; the inner-finally reap awaits it and the
+    # patched ``_parent_cancel_landed`` reports True.
+    async def _real_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _real_playback)
 
     exit_code = await _run_voice_until_done(timeout=5.0)
     assert exit_code == 2  # pump sentinel ends the run
     out = capsys.readouterr().out
-    # Either [stopped] (if the inner-finally re-raise fired) or
-    # [barged in] (if the normal THINKING-origin BARGE_IN path ran
-    # to completion before the patch could flip parent_cancelled).
-    # The point of this test is coverage of the Finding-2 True
-    # branches, which the ``_parent_cancel_landed`` patch guarantees
-    # — the message shape depends on which site re-raised first.
-    assert "[stopped]" in out or "[barged in]" in out, (
-        f"turn 1 must take a recovery path; stdout was:\n{out!r}"
+    # Targeted-reap assertions: the inner finally's reaps at
+    # L1303 (playback_task) and L1325 (first_chunk_waiter) MUST
+    # both invoke ``_cancel_child`` on this path. If the overrides
+    # were clobbered (the pre-fix ordering bug) the helper's
+    # one-byte synth would set first_chunk_event, close
+    # first_chunk_waiter early, and the reap would short-circuit —
+    # these assertions would fail as cleanly as if the production
+    # reap sites were removed.
+    assert "voice-loop-playback" in cancelled_names, (
+        f"playback_task reap at L1303 must fire; _cancel_child saw {cancelled_names!r}"
+    )
+    assert "voice-loop-first-chunk-waiter" in cancelled_names, (
+        f"first_chunk_waiter reap at L1325 must fire; _cancel_child saw {cancelled_names!r}"
+    )
+    # ``_parent_cancel_landed`` returns True ONLY after
+    # ``_cancel_child(playback_task)`` in this test, so the only
+    # path to ``parent_cancelled=True`` runs through the playback
+    # reap's own ``if _parent_cancel_landed(...)`` line at L1309.
+    # Dropping that line in production code removes ``[stopped]``
+    # from the output and this assertion fails.
+    assert "[stopped]" in out, (
+        f"playback reap's parent-cancel tracking must drive [stopped]; stdout was:\n{out!r}"
+    )
+
+
+async def test_voice_mode_parent_cancel_in_first_chunk_reap_sets_flag(monkeypatch, capsys):
+    """#113 (post-review finding 2, first_chunk_waiter site): the
+    first_chunk_waiter reap in the inner finally (L1324-1331)
+    follows the same ``_cancel_child`` + inline-await +
+    ``_parent_cancel_landed`` pattern as the playback_task reap.
+    This test targets it specifically: ``_parent_cancel_landed``
+    returns True ONLY after ``_cancel_child`` was called on
+    ``voice-loop-first-chunk-waiter``. If the production
+    first_chunk reap's ``if _parent_cancel_landed(...)`` line at
+    L1330 is dropped, the subsequent reaps (barge_in_waiter_pre,
+    press_watcher_task) see non-matching ``last_cancelled`` values
+    and get False — ``parent_cancelled`` stays False — ``[stopped]``
+    is not printed and this test fails.
+
+    Shares the overall setup with the playback-site test above —
+    THINKING-origin cancel path, never-yielding synth so
+    ``first_chunk_event`` is clear at the reap guard.
+    """
+    _set_voice_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    import agent.loop as _loop
+
+    original_cancel_child = _loop._cancel_child
+    cancelled_names: list[str] = []
+    last_cancelled: list[str] = [""]
+
+    def _tracking_cancel_child(task):
+        name = task.get_name()
+        cancelled_names.append(name)
+        last_cancelled[0] = name
+        return original_cancel_child(task)
+
+    def _targeted_parent_cancel_landed(_before):
+        return last_cancelled[0] == "voice-loop-first-chunk-waiter"
+
+    monkeypatch.setattr("agent.loop._cancel_child", _tracking_cancel_child)
+    monkeypatch.setattr("agent.loop._parent_cancel_landed", _targeted_parent_cancel_landed)
+
+    press_in_thinking = asyncio.Event()
+
+    async def _stt_with_press(*_a, **_kw):
+        press_in_thinking.set()
+        return "turn 1"
+
+    _install_108_voice_mocks(
+        monkeypatch,
+        ptt_script=[
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+            ("wait", press_in_thinking),
+            ("yield", ptt.PTTEvent.PRESSED),
+            ("yield", ptt.PTTEvent.RELEASED),
+        ],
+        stt_results=[_stt_with_press],
+    )
+    monkeypatch.setattr("agent.stt.transcribe", _stt_with_press)
+
+    async def _never_sentenced():
+        if False:
+            yield ""
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        "agent.loop.stream_sentences",
+        lambda *a, **kw: _never_sentenced(),
+    )
+
+    import contextlib as _ctx
+
+    async def _never_synth(text_chunks):
+        async for _ in text_chunks:
+            pass
+        await asyncio.sleep(10)
+        with _ctx.suppress(GeneratorExit):
+            yield b""
+
+    monkeypatch.setattr("agent.tts.synthesize", _never_synth)
+
+    async def _real_playback(chunks, *_a, **_kw):
+        async for _ in chunks:
+            pass
+
+    monkeypatch.setattr("agent.audio.playback", _real_playback)
+
+    exit_code = await _run_voice_until_done(timeout=5.0)
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    assert "voice-loop-first-chunk-waiter" in cancelled_names, (
+        f"first_chunk_waiter reap at L1325 must fire; _cancel_child saw {cancelled_names!r}"
+    )
+    assert "[stopped]" in out, (
+        f"first_chunk_waiter reap's parent-cancel tracking must drive [stopped]; "
+        f"stdout was:\n{out!r}"
     )
 
 
