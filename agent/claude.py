@@ -305,8 +305,9 @@ async def stream_turn(
             round (see :class:`NetworkError`).
         agent.tools.ToolRoundInvariantError: an impossible state —
             a ``tool_use`` block appeared under
-            ``tool_choice={"type":"none"}``, or ``stop_reason`` was
-            ``"tool_use"`` without a ``tool_use`` block in content.
+            ``tool_choice={"type":"none"}``, ``stop_reason`` was
+            ``"tool_use"`` without a ``tool_use`` block in content, or
+            it was ``"tool_use"`` when no tools were sent.
         asyncio.CancelledError: propagated unconditionally. Never
             caught. The ``async with`` on the stream and dispatch's
             own cancel-safety handle teardown; no partial
@@ -378,6 +379,12 @@ async def stream_turn(
         # → agent.claude would be a top-level cycle.
         from agent.tools import ToolRoundInvariantError
 
+        if not tools_active:
+            # No tools were sent, so there is nothing to dispatch and no
+            # round cap on the request. Same for None and an empty registry.
+            raise ToolRoundInvariantError(
+                f"stop_reason='tool_use' on round {round_index} but no tools were sent"
+            )
         if tool_block is None:
             # The API spec says tool_use stop_reason implies a
             # tool_use block in content. Treat the absence as the
@@ -393,7 +400,7 @@ async def stream_turn(
             raise ToolRoundInvariantError(
                 f"tool_use block under tool_choice='none' on round {round_index}"
             )
-        assert registry is not None  # tool_use implies tools_active implies registry
+        assert registry is not None  # narrow for the type checker
 
         yield ToolStarted(tool_block.name)
         # CancelledError here propagates through the generator

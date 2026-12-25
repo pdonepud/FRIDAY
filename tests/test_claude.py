@@ -1142,6 +1142,28 @@ async def test_stream_turn_invariant_tool_use_under_forced_none(
             pass
 
 
+@pytest.mark.parametrize("registry", [None, ToolRegistry([])], ids=["none", "empty"])
+async def test_stream_turn_invariant_tool_use_when_no_tools_sent(mock_claude_client, registry):
+    """An empty registry behaves like ``None``: a ``tool_use`` response
+    raises instead of dispatching and starting another round."""
+    block = ToolUseBlock(type="tool_use", id="toolu_1", name="echo", input={})
+    _script_rounds(
+        mock_claude_client,
+        [(["r1"], "tool_use", [block]), (["r2"], "end_turn", [])],
+    )
+    events = []
+
+    with pytest.raises(ToolRoundInvariantError, match="no tools were sent"):
+        async for ev in agent.claude.stream_turn(
+            [{"role": "user", "content": "q"}], "sys", registry=registry
+        ):
+            events.append(ev)
+
+    assert events == [TextDelta("r1")]
+    mock_claude_client.messages.stream.assert_called_once()
+    assert "tools" not in mock_claude_client.messages.stream.call_args.kwargs
+
+
 async def test_stream_turn_invariant_tool_use_without_block(mock_claude_client):
     """``stop_reason='tool_use'`` with no ``tool_use`` block in content
     raises ``ToolRoundInvariantError``."""

@@ -720,8 +720,15 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                         elif isinstance(event, ToolFinished):
                             _log.debug("tool finished: %s is_error=%s", event.name, event.is_error)
                             after_tool = True
-                print()
-                buffer.append(Turn(role="assistant", content="".join(chunks)))
+                reply = "".join(chunks)
+                if reply.strip():
+                    print()
+                    buffer.append(Turn(role="assistant", content=reply))
+                else:
+                    # #139: an empty assistant turn is useless as
+                    # context. Drop the pair, as voice_loop does.
+                    print("[no reply]")
+                    buffer.pop_last()
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # #55 D3 (R4): mid-stream Ctrl+C. Under asyncio.run
                 # (the only driver today) SIGINT delivers via main-

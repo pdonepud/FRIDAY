@@ -6091,3 +6091,60 @@ async def test_run_closes_registry_when_startup_fails(monkeypatch):
         await run()
     assert len(built) == 1
     assert closed == built
+
+
+# =================================================================
+# #139 — text_loop: empty reply
+# =================================================================
+
+_EMPTY_REPLIES = {
+    "empty": [TurnEnd("end_turn")],
+    "whitespace": [TextDelta(" \n"), TurnEnd("end_turn")],
+    "tool_turn": [
+        ToolStarted("lookup"),
+        ToolFinished("lookup", False),
+        ToolStarted("lookup"),
+        ToolFinished("lookup", False),
+        TurnEnd("end_turn"),
+    ],
+}
+
+
+@pytest.mark.parametrize("kind", list(_EMPTY_REPLIES))
+async def test_text_loop_empty_reply_drops_the_turn(monkeypatch, capsys, kind):
+    """No visible text: say so, store neither turn, and send neither
+    with the next request."""
+    from agent.loop import text_loop
+
+    _make_input_script(monkeypatch, ["first", "second", EOFError()])
+    calls = _script_turns(
+        monkeypatch, _EMPTY_REPLIES[kind], [TextDelta("hello"), TurnEnd("end_turn")]
+    )
+    buffer = ConversationBuffer()
+
+    assert await text_loop(buffer, ToolRegistry([_StubTool()])) == 0
+
+    assert capsys.readouterr().out.count("[no reply]") == 1
+    assert calls[1][0] == [{"role": "user", "content": "second"}]
+    assert [(t.role, t.content) for t in buffer] == [("user", "second"), ("assistant", "hello")]
+
+
+async def test_text_loop_empty_reply_still_runs_memory_writer(monkeypatch):
+    """ "Remember that X" is saved even when Claude says nothing back."""
+    from agent.loop import text_loop
+
+    written = []
+
+    async def _capture(_db_path, user_turn, prior_assistant=None, *, task_registry=None):
+        written.append(user_turn)
+        return (None, None)
+
+    monkeypatch.setattr("agent.loop.process_turn_for_memory", _capture)
+    _make_input_script(monkeypatch, ["remember that I like tea", EOFError()])
+    _script_turns(monkeypatch, _EMPTY_REPLIES["empty"])
+    buffer = ConversationBuffer()
+
+    await text_loop(buffer, ToolRegistry([]))
+
+    assert written == ["remember that I like tea"]
+    assert list(buffer) == []
