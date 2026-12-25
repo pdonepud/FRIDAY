@@ -43,7 +43,6 @@ async def _use_elevenlabs():
 async def test_unmocked_provider_raises_and_is_recorded(
     monkeypatch, network_attempts, use, provider
 ):
-    monkeypatch.setattr(agent.stt, "_client", None)
     monkeypatch.setenv("ELEVENLABS_API_KEY", "test-key")
     with pytest.raises(network_guard.UnmockedNetworkError, match=provider):
         await use()
@@ -66,6 +65,25 @@ def test_allow_network_marker_leaves_the_real_client_in_place(monkeypatch):
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     assert isinstance(agent.claude._get_client(), anthropic.AsyncAnthropic)
+
+
+# The next two tests are a pair and rely on file order: the first leaves
+# a client in the cache, the second must not be handed it.
+
+
+@pytest.mark.allow_network
+def test_isolation_part_1_opted_in_test_caches_a_deepgram_client(monkeypatch):
+    stub = object()
+    monkeypatch.setattr(agent.stt, "AsyncDeepgramClient", lambda: stub)
+    assert agent.stt._get_client() is stub
+    assert agent.stt._client is stub
+
+
+def test_isolation_part_2_cached_client_does_not_bypass_the_guard(network_attempts):
+    with pytest.raises(network_guard.UnmockedNetworkError, match="Deepgram"):
+        agent.stt._get_client()
+    assert network_attempts == ["Deepgram"]
+    network_attempts.clear()
 
 
 def test_child_process_dies_on_unmocked_client():

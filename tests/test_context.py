@@ -743,14 +743,23 @@ def _schemas(tokens: int) -> list[dict]:
     return [{"name": "lookup", "description": description, "input_schema": {"type": "object"}}]
 
 
-async def test_build_messages_tool_schemas_count_as_fixed_cost(monkeypatch):
+@pytest.mark.parametrize("counter", ["tiktoken", "fallback"])
+async def test_build_messages_tool_schemas_count_as_fixed_cost(monkeypatch, counter):
     """Schemas take room from the buffer: history that fits without
-    them loses its oldest turns with them."""
+    them loses its oldest turns with them. Holds under tiktoken and
+    under the char/4 fallback, which counts this text higher."""
+    import agent.context
+
+    if counter == "fallback":
+        monkeypatch.setattr(agent.context, "_encoder", None)
+        monkeypatch.setattr(agent.context, "_encoder_available", False)
     _install_fake_search(monkeypatch, [])
     history = [
-        (role, f"{i}: " + _SENTENCE * 20) for i in range(4) for role in ("user", "assistant")
+        (role, f"{i}: " + _SENTENCE * 16) for i in range(4) for role in ("user", "assistant")
     ]
     buf = _buffer_with([*history, ("user", "hi")])
+    history_cost = sum(_count_tokens(text) + _ROLE_OVERHEAD_TOKENS for _, text in history)
+    assert history_cost < _BUFFER_PRUNE_TARGET, "the buffer cap must not be what prunes"
 
     _, without = await build_messages("hi", buf, "sys")
     system, with_schemas = await build_messages("hi", buf, "sys", tool_schemas=_schemas(5000))

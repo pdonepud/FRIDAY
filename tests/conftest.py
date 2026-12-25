@@ -40,6 +40,12 @@ def network_attempts(request, monkeypatch):
     """
     from tests import network_guard
 
+    # A cached client skips the constructor the guard replaces. Reset
+    # before the opt-out check: monkeypatch then also undoes whatever an
+    # allow_network test caches. (Anthropic: _reset_claude_client_cache.)
+    monkeypatch.setattr("agent.stt._client", None)
+    monkeypatch.setattr("agent.tts._client", None)
+
     attempts: list[str] = []
     if request.node.get_closest_marker("allow_network"):
         yield attempts
