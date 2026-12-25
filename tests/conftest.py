@@ -19,6 +19,52 @@ from unittest.mock import AsyncMock, MagicMock  # noqa: E402
 import pytest  # noqa: E402
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "allow_network: let this test build real provider clients (see tests/network_guard.py)",
+    )
+
+
+@pytest.fixture(autouse=True)
+def network_attempts(request, monkeypatch):
+    """Block real provider clients; fail the test if one was attempted.
+
+    Raising at the call is not enough on its own: the loops and the
+    memory classifier catch ``Exception``, so a missed mock could be
+    swallowed and the test still pass. Attempts are therefore recorded
+    and re-checked at teardown.
+
+    Yields the list of attempts so the guard's own tests can inspect
+    and clear it. Opt out with ``@pytest.mark.allow_network``.
+    """
+    from tests import network_guard
+
+    # A cached client skips the constructor the guard replaces. Reset
+    # before the opt-out check: monkeypatch then also undoes whatever an
+    # allow_network test caches. (Anthropic: _reset_claude_client_cache.)
+    for module, _attr, _provider in network_guard.voice_seams():
+        monkeypatch.setattr(module, "_client", None)
+
+    attempts: list[str] = []
+    if request.node.get_closest_marker("allow_network"):
+        yield attempts
+        return
+
+    def _block(provider):
+        attempts.append(provider)
+        raise network_guard.UnmockedNetworkError(provider)
+
+    for target, attr, provider in network_guard.targets():
+        monkeypatch.setattr(target, attr, network_guard.blocker(provider, _block))
+    # Inherited by subprocesses, so a child that forgets
+    # ``install_in_child`` still cannot reach Anthropic.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", network_guard.DEAD_URL)
+    yield attempts
+    if attempts:
+        pytest.fail(f"test tried to use a real provider client: {attempts}")
+
+
 @pytest.fixture(autouse=True)
 def _default_get_final_message_on_mk_stream_ctx(monkeypatch):
     """Install a default ``get_final_message`` on every ``_mk_stream_ctx`` output.

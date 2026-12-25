@@ -726,3 +726,82 @@ async def test_warm_encoder_is_idempotent_when_already_failed(_reset_encoder_sta
 
     assert agent.context._encoder is None
     assert called == []
+
+
+# =================================================================
+# #122 — tool schemas as fixed cost (ADR-0008 Decision 5)
+# =================================================================
+
+_SENTENCE = (
+    "The lookup covers upcoming assignments, their due dates and the course they belong to. "
+)
+
+
+def _schemas(tokens: int) -> list[dict]:
+    """One realistic schema whose description is roughly ``tokens`` long."""
+    description = _SENTENCE * (tokens // _count_tokens(_SENTENCE))
+    return [{"name": "lookup", "description": description, "input_schema": {"type": "object"}}]
+
+
+@pytest.mark.parametrize("counter", ["tiktoken", "fallback"])
+async def test_build_messages_tool_schemas_count_as_fixed_cost(monkeypatch, counter):
+    """Schemas take room from the buffer: history that fits without
+    them loses its oldest turns with them. Holds under tiktoken and
+    under the char/4 fallback, which counts this text higher."""
+    import agent.context
+
+    if counter == "fallback":
+        monkeypatch.setattr(agent.context, "_encoder", None)
+        monkeypatch.setattr(agent.context, "_encoder_available", False)
+    _install_fake_search(monkeypatch, [])
+    history = [
+        (role, f"{i}: " + _SENTENCE * 16) for i in range(4) for role in ("user", "assistant")
+    ]
+    buf = _buffer_with([*history, ("user", "hi")])
+    history_cost = sum(_count_tokens(text) + _ROLE_OVERHEAD_TOKENS for _, text in history)
+    assert history_cost < _BUFFER_PRUNE_TARGET, "the buffer cap must not be what prunes"
+
+    _, without = await build_messages("hi", buf, "sys")
+    system, with_schemas = await build_messages("hi", buf, "sys", tool_schemas=_schemas(5000))
+
+    assert len(without) == len(history) + 1, "history must fit when there are no tools"
+    assert 1 < len(with_schemas) < len(without)
+    assert with_schemas == without[-len(with_schemas) :]
+    assert system == "sys", "schemas are counted, never added to the prompt"
+
+
+async def test_build_messages_tool_schemas_count_in_drift_check(monkeypatch, caplog):
+    """A system prompt under budget on its own drifts over it once the
+    schemas are included in the final count."""
+    caplog.set_level(logging.WARNING, logger="agent.context")
+    _install_fake_search(monkeypatch, [])
+    base = _SENTENCE * (5000 // _count_tokens(_SENTENCE))
+    buf = _buffer_with([("user", "hi")])
+
+    await build_messages("hi", buf, base)
+    assert not any("budget_estimate_drift" in r.message for r in caplog.records)
+
+    await build_messages("hi", buf, base, tool_schemas=_schemas(4000))
+    assert any("event=budget_estimate_drift" in r.message for r in caplog.records)
+
+
+async def test_build_messages_empty_tool_schemas_cost_nothing(monkeypatch):
+    """``json.dumps([])`` is ``"[]"``; counting it would break parity
+    with the pre-tools budget."""
+    import agent.context
+
+    _install_fake_search(monkeypatch, [])
+    counted = []
+    real = agent.context._count_tokens
+    monkeypatch.setattr(
+        agent.context, "_count_tokens", lambda text: counted.append(text) or real(text)
+    )
+    buf = _buffer_with([("user", "hi")])
+
+    default = await build_messages("hi", buf, "sys")
+    counted_by_default = list(counted)
+    counted.clear()
+
+    assert await build_messages("hi", buf, "sys", tool_schemas=[]) == default
+    assert counted == counted_by_default
+    assert "[]" not in counted

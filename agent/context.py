@@ -8,7 +8,9 @@ and the base system prompt, and returns an
 
 Four-tier priority order from ADR-0007 §Assembly order (highest first):
 
-1. **System prompt** — base ``base_system`` text. Always full.
+1. **System prompt** — base ``base_system`` text. Always full. Active tool
+   schemas (``tool_schemas``) are fixed cost alongside it (ADR-0008
+   Decision 5): never pruned, and never returned — the seam sends them.
 2. **Current user turn** — never pruned. If it alone exceeds the overall
    budget a WARNING logs and assembly sends anyway (ADR-0007 Decision 2).
 3. **Top-K retrieved long-term memories** — via
@@ -87,8 +89,10 @@ follow-up tracks the ADR wording update.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Final
+from collections.abc import Mapping, Sequence
+from typing import Any, Final
 
 import tiktoken
 
@@ -258,6 +262,18 @@ def _count_tokens(text: str) -> int:
     return len(enc.encode_ordinary(text))
 
 
+def _count_tool_schema_tokens(tool_schemas: Sequence[Mapping[str, Any]]) -> int:
+    """Token cost of the serialized tool schemas; 0 when there are none.
+
+    The explicit empty guard matters: ``json.dumps([])`` is ``"[]"``,
+    which would count as a token although an empty registry sends no
+    ``tools`` field at all.
+    """
+    if not tool_schemas:
+        return 0
+    return _count_tokens(json.dumps(list(tool_schemas), ensure_ascii=False))
+
+
 def _format_memory_section(memories: list) -> str:
     """Return the memory-injection block, or empty string on no memories.
 
@@ -340,6 +356,8 @@ async def build_messages(
     current_turn: str,
     buffer: ConversationBuffer,
     base_system: str,
+    *,
+    tool_schemas: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, list[dict]]:
     """Assemble the ``(system, messages)`` pair for an Anthropic request.
 
@@ -353,6 +371,12 @@ async def build_messages(
     ``buffer[-1]`` per #101's loop wiring; the assembler reads
     ``list(buffer)[:-1]`` as the prior history and reconstructs the
     final user message from ``current_turn``.
+
+    ``tool_schemas`` is ``ToolRegistry.spec_for_claude()``'s output. It
+    counts as fixed cost and in the final verification (ADR-0008
+    Decision 5) and does not change the returned pair. Plain data rather
+    than the registry itself because :mod:`agent.tools` imports this
+    module.
 
     Memory-retrieval failures (anything ``search_memories`` raises) log
     a WARNING and the assembly proceeds with zero memories — memory
@@ -384,7 +408,8 @@ async def build_messages(
     # silently eat the 20% safety margin.
     base_system_tokens = _count_tokens(base_system)
     current_turn_tokens = _count_tokens(current_turn)
-    fixed = base_system_tokens + current_turn_tokens + _ROLE_OVERHEAD_TOKENS
+    tool_schema_tokens = _count_tool_schema_tokens(tool_schemas)
+    fixed = base_system_tokens + tool_schema_tokens + current_turn_tokens + _ROLE_OVERHEAD_TOKENS
 
     # --- 3. User-turn-exceeds-budget guard --------------------------
     user_turn_overflow = current_turn_tokens > _CONTEXT_BUDGET_TOKENS
@@ -427,8 +452,10 @@ async def build_messages(
     messages.append({"role": "user", "content": current_turn})
 
     # --- 7. Final verification (tiktoken-only per D4) ---------------
-    verified_tokens = _count_tokens(assembled_system) + sum(
-        _count_tokens(m["content"]) + _ROLE_OVERHEAD_TOKENS for m in messages
+    verified_tokens = (
+        _count_tokens(assembled_system)
+        + tool_schema_tokens
+        + sum(_count_tokens(m["content"]) + _ROLE_OVERHEAD_TOKENS for m in messages)
     )
     if verified_tokens > _CONTEXT_BUDGET_TOKENS:
         _log.warning(

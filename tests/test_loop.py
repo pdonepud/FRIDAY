@@ -27,6 +27,8 @@ import pytest
 from agent import audio, ptt, stt, tts
 from agent.buffer import ConversationBuffer
 from agent.claude import APIConnectionError, AuthenticationError, RateLimitError
+from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd
+from agent.tools import ToolRegistry, ToolResult, ToolSpec
 
 # --- #101 wiring neutralization --------------------------------------
 #
@@ -89,7 +91,7 @@ def _neutralize_loop_wirings_101(monkeypatch):
     # buffer.as_messages() with leading non-user stripped — mirroring
     # the pre-#79 shape so the captured_messages assertions in the
     # existing voice tests still see the expected content).
-    async def _passthrough_build_messages(current_turn, buffer, base_system):
+    async def _passthrough_build_messages(current_turn, buffer, base_system, *, tool_schemas=()):
         msgs = buffer.as_messages()
         while msgs and msgs[0]["role"] != "user":
             msgs.pop(0)
@@ -106,6 +108,33 @@ def _neutralize_loop_wirings_101(monkeypatch):
     import agent.memory
 
     agent.memory._pending_tasks.clear()
+
+
+@pytest.fixture(autouse=True)
+def _token_fakes_drive_stream_turn(monkeypatch):
+    """Let tests that patch ``agent.loop.stream_tokens`` drive ``stream_turn``.
+
+    #122 moved ``text_loop`` from ``stream_tokens`` to ``stream_turn``.
+    This adapter turns each token from a test's fake into a
+    ``TextDelta``, so the pre-#122 text tests keep their fakes and
+    assertions, which is the empty-registry parity proof. ``agent.loop`` no longer
+    has a ``stream_tokens`` name; it exists only as this adapter's hook.
+    New tests patch ``agent.loop.stream_turn`` directly.
+    """
+    import agent.loop as _loop
+
+    def _unpatched(_messages, _system):
+        raise AssertionError("test reached Claude without patching a stream fake")
+
+    monkeypatch.setattr(_loop, "stream_tokens", _unpatched, raising=False)
+
+    async def _adapter(messages, system, registry=None):
+        async with contextlib.aclosing(_loop.stream_tokens(messages, system)) as tokens:
+            async for token in tokens:
+                yield TextDelta(token)
+        yield TurnEnd("end_turn")
+
+    monkeypatch.setattr(_loop, "stream_turn", _adapter)
 
 
 # --- Fake async-iterator helpers ----------------------------------------
@@ -2299,7 +2328,7 @@ async def test_text_loop_continues_when_memory_call_raises(monkeypatch):
     from agent.loop import text_loop
 
     # Should NOT raise — loop proceeds to reply.
-    rc = await text_loop(buffer)
+    rc = await text_loop(buffer, ToolRegistry([]))
     assert rc == 0
 
     # The reply was actually streamed.
@@ -2347,7 +2376,7 @@ async def test_text_loop_appends_user_turn_to_buffer(monkeypatch):
 
     from agent.loop import text_loop
 
-    rc = await text_loop(buffer)
+    rc = await text_loop(buffer, ToolRegistry([]))
     assert rc == 0
 
     turns = list(buffer)
@@ -2364,7 +2393,7 @@ async def test_text_loop_appends_assistant_turn_to_buffer(monkeypatch):
 
     from agent.loop import text_loop
 
-    await text_loop(buffer)
+    await text_loop(buffer, ToolRegistry([]))
 
     turns = list(buffer)
     assistant_turns = [t for t in turns if t.role == "assistant"]
@@ -2381,7 +2410,7 @@ async def test_text_loop_passes_as_messages_to_claude(monkeypatch):
 
     from agent.loop import text_loop
 
-    await text_loop(buffer)
+    await text_loop(buffer, ToolRegistry([]))
 
     assert len(captured) == 1
     assert captured[0] == [{"role": "user", "content": "ping"}]
@@ -2398,7 +2427,7 @@ async def test_text_loop_mid_stream_failure_pops_last_user_turn(monkeypatch):
 
     from agent.loop import text_loop
 
-    await text_loop(buffer)
+    await text_loop(buffer, ToolRegistry([]))
 
     # The failed turn got popped → buffer is empty.
     turns = list(buffer)
@@ -2496,7 +2525,7 @@ async def test_text_loop_fires_process_turn_for_memory_on_user_turn(monkeypatch)
 
     from agent.loop import text_loop
 
-    await text_loop(buffer)
+    await text_loop(buffer, ToolRegistry([]))
 
     assert len(calls) == 1
     assert calls[0]["user_turn"] == "hello world"
@@ -2580,7 +2609,7 @@ async def test_loop_drains_pending_classifier_tasks_on_exit(monkeypatch):
 
     from agent.loop import text_loop
 
-    await text_loop(buffer)
+    await text_loop(buffer, ToolRegistry([]))
 
     # The drain in the outer finally should have awaited the task.
     assert completed.is_set()
@@ -2614,7 +2643,7 @@ async def test_loop_cancels_stragglers_on_drain_timeout(monkeypatch, caplog):
 
         from agent.loop import text_loop
 
-        await text_loop(buffer)
+        await text_loop(buffer, ToolRegistry([]))
 
         # Let the just-cancel()ed task reach its final state; cancel()
         # only schedules — the task is still "cancelling" until it
@@ -2661,7 +2690,7 @@ async def test_run_calls_init_session_state_once_on_audio_probe_failure(monkeypa
 
     captured_buffer = {}
 
-    async def fake_text_loop(buffer):
+    async def fake_text_loop(buffer, registry):
         captured_buffer["b"] = buffer
         return 0
 
@@ -2710,6 +2739,10 @@ def test_text_loop_session_and_writer_persist_across_restart(tmp_path):
         import sys
         sys.path.insert(0, {str(repo_root)!r})
 
+        # A missed mock must kill this child, not reach the network.
+        from tests.network_guard import install_in_child
+        install_in_child()
+
         # Pin get_data_dir to the tmp dir so the loop persists into
         # tmp_path, not the real user data dir. ``agent.memory`` and
         # ``agent.session`` import ``get_data_dir`` at module load,
@@ -2744,9 +2777,11 @@ def test_text_loop_session_and_writer_persist_across_restart(tmp_path):
         # Mock the Anthropic streaming call so run() doesn't fire a
         # real HTTP request after we append the user turn.
         import agent.loop
-        async def _fake_tokens(messages, system):
-            yield "noted"
-        agent.loop.stream_tokens = _fake_tokens
+        from agent.events import TextDelta, TurnEnd
+        async def _fake_turn(messages, system, registry=None):
+            yield TextDelta("noted")
+            yield TurnEnd("end_turn")
+        agent.loop.stream_turn = _fake_turn
 
         sys.argv = ["agent", "--text"]
         rc = asyncio.run(agent.loop.run())
@@ -2772,6 +2807,9 @@ def test_text_loop_session_and_writer_persist_across_restart(tmp_path):
     assert any("FRIDAY uses SQLite for memory" in t.get("content", "") for t in user_turns), (
         f"session.json did not carry the user Turn: {payload}"
     )
+
+    # The reply came from the scripted fake, not from anywhere else.
+    assert [t["content"] for t in payload["turns"] if t["role"] == "assistant"] == ["noted"]
 
     # Verify memory.db captured the explicit-cue row.
     import sqlite3 as _sqlite3
@@ -5784,3 +5822,272 @@ async def test_voice_mode_cancelled_error_after_force_barge_in_clears_resume(mon
         f"transcribe must be called ONCE (no resume_capture after [stopped]); "
         f"got {observed_stt_calls}, stdout:\n{out!r}"
     )
+
+
+# =================================================================
+# #122 — registry lifecycle + text_loop on stream_turn
+# =================================================================
+
+
+class _StubTool:
+    """Registered but never run: these tests script ``stream_turn``."""
+
+    spec = ToolSpec(
+        name="lookup",
+        description="look something up",
+        input_schema={"type": "object", "properties": {}},
+        timeout_s=5.0,
+        read_only=True,
+    )
+
+    async def run(self, inp):  # pragma: no cover
+        return ToolResult(content="unused")
+
+
+def _script_turns(monkeypatch, *turns):
+    """Patch ``agent.loop.stream_turn`` with one scripted event list per call.
+
+    Returns the ``(messages, system, registry)`` tuple of every call.
+    """
+    calls: list[tuple] = []
+    scripts = iter(turns)
+
+    async def _fake(messages, system, registry=None):
+        calls.append(([dict(m) for m in messages], system, registry))
+        for event in next(scripts):
+            yield event
+
+    monkeypatch.setattr("agent.loop.stream_turn", _fake)
+    return calls
+
+
+def _track_registries(monkeypatch):
+    """Record every registry ``run()`` builds and every ``aclose()``."""
+    built: list[ToolRegistry] = []
+    closed: list[ToolRegistry] = []
+
+    class _Tracked(ToolRegistry):
+        def __init__(self, tools):
+            super().__init__(tools)
+            built.append(self)
+
+        async def aclose(self):
+            closed.append(self)
+            await super().aclose()
+
+    monkeypatch.setattr("agent.loop.ToolRegistry", _Tracked)
+    return built, closed
+
+
+_TOOL_TURN = (
+    TextDelta("Let me check."),
+    ToolStarted("lookup"),
+    ToolFinished("lookup", False),
+    TextDelta("You've got "),
+    TextDelta("two due."),
+    TurnEnd("end_turn"),
+)
+
+
+async def test_text_loop_joins_tool_rounds_in_output_and_buffer(monkeypatch, capsys, caplog):
+    """Both rounds print as one reply and land as one assistant Turn.
+    Tool events reach the DEBUG log and never the user."""
+    from agent.loop import text_loop
+
+    caplog.set_level("DEBUG", logger="agent.loop")
+    _make_input_script(monkeypatch, ["what's due?", EOFError()])
+    calls = _script_turns(monkeypatch, _TOOL_TURN)
+    registry = ToolRegistry([_StubTool()])
+    buffer = ConversationBuffer()
+
+    assert await text_loop(buffer, registry) == 0
+
+    reply = "Let me check. You've got two due."
+    assert [(t.role, t.content) for t in buffer] == [
+        ("user", "what's due?"),
+        ("assistant", reply),
+    ]
+    out = capsys.readouterr().out
+    assert f"friday > {reply}\n" in out
+    assert "lookup" not in out
+    assert calls[0][2] is registry
+    logged = [r.getMessage() for r in caplog.records if r.name == "agent.loop"]
+    assert logged == ["tool started: lookup", "tool finished: lookup is_error=False"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (["One."], ["Two."], "One. Two."),
+        (["One. "], ["Two."], "One. Two."),
+        (["One."], ["\nTwo."], "One.\nTwo."),
+        # Silent tool call: nothing to separate from.
+        ([], ["Two."], "Two."),
+        # An empty delta must not decide the separator for the real text.
+        (["One."], ["", "\nTwo."], "One.\nTwo."),
+        # Only the round boundary is touched, never deltas within a round.
+        (["O", "ne."], ["T", "wo."], "One. Two."),
+    ],
+)
+async def test_text_loop_round_separator(monkeypatch, before, after, expected):
+    from agent.loop import text_loop
+
+    _make_input_script(monkeypatch, ["hi", EOFError()])
+    _script_turns(
+        monkeypatch,
+        [
+            *map(TextDelta, before),
+            ToolStarted("lookup"),
+            ToolFinished("lookup", False),
+            *map(TextDelta, after),
+            TurnEnd("end_turn"),
+        ],
+    )
+    buffer = ConversationBuffer()
+    await text_loop(buffer, ToolRegistry([]))
+    assert list(buffer)[-1].content == expected
+
+
+async def test_text_loop_passes_registry_schemas_to_build_messages(monkeypatch):
+    from agent.loop import text_loop
+
+    seen = []
+
+    async def _build(current_turn, buffer, base_system, *, tool_schemas=()):
+        seen.append(tool_schemas)
+        return (base_system, buffer.as_messages())
+
+    monkeypatch.setattr("agent.loop.build_messages", _build)
+    _make_input_script(monkeypatch, ["hi", EOFError()])
+    _script_turns(monkeypatch, _TOOL_TURN)
+    registry = ToolRegistry([_StubTool()])
+
+    await text_loop(ConversationBuffer(), registry)
+    assert seen == [registry.spec_for_claude()]
+    assert seen[0], "the registry must be non-empty for this to prove anything"
+
+
+async def test_text_loop_closes_stream_turn_when_consumer_raises(monkeypatch):
+    """stream_turn's caller contract: an error on the consumer's side
+    closes the generator before the next prompt, not at GC time."""
+    from agent.loop import text_loop
+
+    closed = []
+    closed_at_second_prompt = []
+
+    class _BadDelta(TextDelta):
+        def __getattribute__(self, name):
+            if name == "text":
+                raise RuntimeError("consumer blew up")
+            return super().__getattribute__(name)
+
+    async def _fake(messages, system, registry=None):
+        try:
+            yield _BadDelta("x")
+            yield TurnEnd("end_turn")
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr("agent.loop.stream_turn", _fake)
+    prompts = iter(["hi"])
+
+    def _input(_prompt):
+        try:
+            return next(prompts)
+        except StopIteration:
+            closed_at_second_prompt.extend(closed)
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", _input)
+    await text_loop(ConversationBuffer(), ToolRegistry([]))
+    assert closed_at_second_prompt == [True]
+
+
+async def test_run_text_empty_registry_request_matches_pre_tier5_shape(
+    monkeypatch, mock_claude_client
+):
+    """run() → text_loop → the real stream_turn: with the registry run()
+    builds, the request carries no tool fields at all."""
+    from agent import claude
+    from agent.loop import run
+    from agent.models import MODEL
+    from agent.system_prompt import SYSTEM_PROMPT
+    from tests.test_claude import _aiter, _mk_stream_ctx
+
+    _set_text_argv(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    _make_input_script(monkeypatch, ["hi", EOFError()])
+    mock_claude_client.messages.stream.return_value = _mk_stream_ctx(_aiter(["hello"]))
+
+    assert await run() == 0
+    mock_claude_client.messages.stream.assert_called_once_with(
+        model=MODEL,
+        max_tokens=claude._MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+
+@pytest.mark.parametrize("path", ["text", "voice", "audio_fallback"])
+@pytest.mark.parametrize("outcome", [0, 2, RuntimeError("loop died")])
+async def test_run_builds_one_registry_and_closes_it(monkeypatch, path, outcome):
+    """All three dispatch paths build one empty registry and close it
+    once, whether the loop returns 0, returns 2 or raises."""
+    from agent.loop import run
+
+    (_set_text_argv if path == "text" else _set_voice_argv)(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+
+    def _probe():
+        if path == "audio_fallback":
+            raise audio.AudioDeviceUnavailable("no mic")
+
+    monkeypatch.setattr("agent.audio.probe_input_device", _probe)
+    monkeypatch.setattr("agent.audio.probe_output_device", lambda: None)
+    built, closed = _track_registries(monkeypatch)
+    entered = []
+
+    def _loop(name):
+        async def _fake(buffer, *args):
+            entered.append((name, args, list(closed)))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        return _fake
+
+    monkeypatch.setattr("agent.loop.text_loop", _loop("text"))
+    monkeypatch.setattr("agent.loop.voice_loop", _loop("voice"))
+
+    if isinstance(outcome, Exception):
+        with pytest.raises(RuntimeError, match="loop died"):
+            await run()
+    else:
+        assert await run() == outcome
+
+    assert len(built) == 1
+    assert built[0].names() == []
+    assert closed == built
+    args = () if path == "voice" else (built[0],)
+    assert entered == [("voice" if path == "voice" else "text", args, [])]
+
+
+async def test_run_closes_registry_when_startup_fails(monkeypatch):
+    from agent.loop import run
+
+    _set_text_argv(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    built, closed = _track_registries(monkeypatch)
+
+    async def _broken_db():
+        raise OSError("disk full")
+
+    monkeypatch.setattr("agent.loop._init_memory_db", _broken_db)
+    with pytest.raises(OSError, match="disk full"):
+        await run()
+    assert len(built) == 1
+    assert closed == built

@@ -1444,6 +1444,8 @@ def test_process_turn_for_memory_subprocess_integration(tmp_path):
         import sys
         sys.path.insert(0, {str(REPO_ROOT)!r})
         from pathlib import Path
+        from tests.network_guard import install_in_child
+        install_in_child()
         from agent.memory import bootstrap_db, process_turn_for_memory
 
         # Mock the classifier so we don't call Anthropic.
