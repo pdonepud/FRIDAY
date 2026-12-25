@@ -11,6 +11,7 @@ as usual.
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from collections.abc import Callable
@@ -30,17 +31,36 @@ class UnmockedNetworkError(RuntimeError):
         super().__init__(f"unmocked {provider} client in a test; patch the seam")
 
 
+def voice_seams() -> list[tuple[ModuleType, str, str]]:
+    """Return ``(module, attribute, provider)`` for the importable voice seams.
+
+    ``agent.stt`` pulls in ``sounddevice``, which fails at import when
+    PortAudio cannot load. The guard runs for every test, so it skips a
+    seam that cannot be imported: nothing in that process can use it, and
+    only the tests that need it should fail.
+
+    Catches ``Exception`` because ``sounddevice`` raises ``OSError`` when
+    the library is missing but ``PortAudioError``, a direct ``Exception``
+    subclass, when it fails to initialize (the October 2026 CI image).
+    """
+    seams = []
+    for name, attr, provider in (
+        ("agent.stt", "AsyncDeepgramClient", "Deepgram"),
+        ("agent.tts", "ws_connect", "ElevenLabs"),
+    ):
+        try:
+            module = importlib.import_module(name)
+        except Exception:
+            continue
+        seams.append((module, attr, provider))
+    return seams
+
+
 def targets() -> list[tuple[ModuleType, str, str]]:
     """Return ``(module, attribute, provider)`` for each seam's way out."""
     import agent.claude
-    import agent.stt
-    import agent.tts
 
-    return [
-        (agent.claude, "AsyncAnthropic", "Anthropic"),
-        (agent.stt, "AsyncDeepgramClient", "Deepgram"),
-        (agent.tts, "ws_connect", "ElevenLabs"),
-    ]
+    return [(agent.claude, "AsyncAnthropic", "Anthropic"), *voice_seams()]
 
 
 def blocker(provider: str, on_attempt: Callable[[str], None]) -> Callable[..., None]:

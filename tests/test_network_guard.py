@@ -115,3 +115,43 @@ def test_child_without_the_guard_inherits_a_dead_anthropic_url():
         [sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=60
     )
     assert result.stdout.strip().rstrip("/") == network_guard.DEAD_URL
+
+
+# Runs pytest with ``import sounddevice`` failing, as on a machine where
+# PortAudio cannot load.
+_NO_PORTAUDIO = """
+import sys
+sys.path.insert(0, {root!r})
+
+class PortAudioError(Exception):
+    pass
+
+class _Broken:
+    def find_spec(self, name, path=None, target=None):
+        if name == "sounddevice":
+            print("sounddevice import blocked")
+            raise {error}("PortAudio cannot load")
+
+sys.meta_path.insert(0, _Broken())
+import pytest
+sys.exit(pytest.main(["-q", "-s", "-p", "no:cacheprovider", *{args!r}]))
+"""
+
+
+@pytest.mark.parametrize("error", ["OSError", "PortAudioError"])
+def test_non_audio_tests_run_when_portaudio_cannot_load(error):
+    script = _NO_PORTAUDIO.format(
+        root=str(_REPO_ROOT),
+        error=error,
+        args=["tests/test_context.py", "-k", "empty_buffer_works"],
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "sounddevice import blocked" in result.stdout, "the simulation did not take effect"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
