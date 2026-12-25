@@ -151,6 +151,7 @@ def test_second_ctrl_c_exits_130_without_traceback(tmp_path):
         encoding="utf-8",
         env=env,
         timeout=60,
+        check=False,
     )
     detail = f"stdout={result.stdout!r} stderr={result.stderr!r}"
 

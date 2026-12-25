@@ -12,10 +12,11 @@ _EXIT_INTERRUPTED = 130
 def main() -> int:
     """Run FRIDAY and return the process exit code.
 
-    ``asyncio.run()`` raises ``KeyboardInterrupt`` when Ctrl+C ends the
-    session. By then it has cancelled the loops and waited for their
-    cleanup, and the session save still runs from ``atexit``, so there is
-    nothing left to do but exit without a traceback (#137).
+    When Ctrl+C ends the session, ``asyncio.run()`` raises
+    ``KeyboardInterrupt`` after cancelling the loops and waiting for their
+    cleanup. A further Ctrl+C during that cleanup can interrupt
+    ``registry.aclose()``; the registry holds no tools today, so that has
+    no effect. The session save still runs from ``atexit`` (#137).
     """
     try:
         return asyncio.run(run())
