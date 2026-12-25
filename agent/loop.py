@@ -12,9 +12,9 @@ loop or the other, returning its int exit code.
 The three streaming SDKs (anthropic, deepgram, elevenlabs) each sit
 behind a dedicated seam module per ADR-0003; this file consumes those
 public surfaces unchanged. Both loops share ``agent/claude.py`` as the
-single LLM seam per ADR-0002: ``stream_tokens`` for text REPL
-character-level streaming, ``stream_sentences`` for voice-path
-sentence-chunking into TTS.
+single LLM seam per ADR-0002: ``stream_turn`` for the text REPL
+(token-level text plus tool events, ADR-0008), ``stream_sentences``
+for voice-path sentence-chunking into TTS.
 
 ## Conversation state (#101)
 
@@ -25,7 +25,7 @@ the voice-to-text fallback on audio-device unavailability — so there
 is no double-load of ``session.json``.
 
 User and assistant turns are appended as :class:`agent.buffer.Turn`
-objects; ``stream_tokens`` / ``stream_sentences`` consume
+objects; ``stream_turn`` / ``stream_sentences`` consume
 ``buffer.as_messages()`` at call time. Every ``messages.pop()`` site
 from #55's error-recovery scaffolding migrates to
 ``buffer.pop_last()`` one-for-one; the recovery structure is
@@ -83,10 +83,10 @@ from agent.claude import (
     NetworkError,
     RateLimitError,
     stream_sentences,
-    stream_tokens,
+    stream_turn,
 )
 from agent.context import build_messages, warm_encoder
-from agent.events import BargeInEvent
+from agent.events import BargeInEvent, TextDelta, ToolFinished, ToolStarted
 
 # ``_pending_tasks`` is a private module-level attribute of
 # ``agent.memory`` (added in #78) — this loop module is the sole
@@ -106,6 +106,7 @@ from agent.session import (
     register_shutdown_save,
 )
 from agent.system_prompt import SYSTEM_PROMPT
+from agent.tools import ToolRegistry
 from agent.turn_state import TurnState, TurnStateMachine
 
 _log = logging.getLogger("agent.loop")
@@ -638,7 +639,20 @@ async def _drain_classifier_tasks() -> None:
         )
 
 
-async def text_loop(buffer: ConversationBuffer) -> int:
+def _round_separator(prior: list[str], text: str) -> str:
+    """Return the separator to put before the first text of a tool round.
+
+    Rounds are separate model responses, so a literal concatenation
+    reads "Let me check.You've got two due". A single space goes in only
+    when text came before and neither side already has whitespace.
+    """
+    joined = "".join(prior)
+    if not joined or joined[-1].isspace() or text[:1].isspace():
+        return ""
+    return " "
+
+
+async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     """Tier-2-preserved keyboard REPL. ``run()`` dispatches here on ``--text``.
 
     Exit codes:
@@ -647,7 +661,8 @@ async def text_loop(buffer: ConversationBuffer) -> int:
 
     Assumes ``run()`` has already loaded ``.env`` and verified
     ``ANTHROPIC_API_KEY`` is present, and loaded ``buffer`` via
-    :func:`_init_session_state`.
+    :func:`_init_session_state`. ``run()`` also owns ``registry``'s
+    lifecycle; this loop only reads it.
     """
     print(_BANNER)
     try:
@@ -679,20 +694,39 @@ async def text_loop(buffer: ConversationBuffer) -> int:
             # pruned chronologically, role-alternation defended at the
             # call boundary. Replaces the ad-hoc #101 CR R2
             # ``_as_user_first_messages`` strip.
-            assembled_system, assembled_messages = await build_messages(user, buffer, SYSTEM_PROMPT)
+            assembled_system, assembled_messages = await build_messages(
+                user, buffer, SYSTEM_PROMPT, tool_schemas=registry.spec_for_claude()
+            )
             print("friday > ", end="", flush=True)
             chunks: list[str] = []
+            after_tool = False
             try:
-                async for chunk in stream_tokens(assembled_messages, assembled_system):
-                    print(chunk, end="", flush=True)
-                    chunks.append(chunk)
+                # stream_turn's caller contract: always consume inside
+                # aclosing, so every exit path closes the HTTP stream
+                # and cancels an in-flight tool.
+                async with contextlib.aclosing(
+                    stream_turn(assembled_messages, assembled_system, registry)
+                ) as events:
+                    async for event in events:
+                        if isinstance(event, TextDelta):
+                            text = event.text
+                            if after_tool and text:
+                                text = _round_separator(chunks, text) + text
+                                after_tool = False
+                            print(text, end="", flush=True)
+                            chunks.append(text)
+                        elif isinstance(event, ToolStarted):
+                            _log.debug("tool started: %s", event.name)
+                        elif isinstance(event, ToolFinished):
+                            _log.debug("tool finished: %s is_error=%s", event.name, event.is_error)
+                            after_tool = True
                 print()
                 buffer.append(Turn(role="assistant", content="".join(chunks)))
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # #55 D3 (R4): mid-stream Ctrl+C. Under asyncio.run
                 # (the only driver today) SIGINT delivers via main-
                 # task cancellation → CancelledError at the next
-                # await inside stream_tokens. KeyboardInterrupt is
+                # await inside stream_turn. KeyboardInterrupt is
                 # kept defensively for alternate drivers that don't
                 # install Runner's SIGINT handler. Text REPL users
                 # expect Ctrl+C to end the session (not interrupt
@@ -1815,36 +1849,41 @@ async def run() -> int:
         if not os.environ.get("ANTHROPIC_API_KEY"):
             print(_MISSING_KEY)
             return 1
-        buffer = _init_session_state()
-        await _init_memory_db()
-        await warm_encoder()
-        return await text_loop(buffer)
+        text_mode = True
+    else:
+        missing = [key for key in _VOICE_REQUIRED_KEYS if not os.environ.get(key)]
+        if missing:
+            print(_voice_missing_keys_message(missing))
+            return 1
 
-    missing = [key for key in _VOICE_REQUIRED_KEYS if not os.environ.get(key)]
-    if missing:
-        print(_voice_missing_keys_message(missing))
-        return 1
+        # #55 D5: startup probes before the voice banner. On device
+        # unavailability, fall back to text mode instead of trying to
+        # open a stream that will tight-loop into [stt chunk source
+        # failed] on every turn. ANTHROPIC_API_KEY is already present
+        # from the voice key check above.
+        text_mode = False
+        try:
+            audio.probe_input_device()
+            audio.probe_output_device()
+        except audio.AudioDeviceUnavailable as e:
+            print(f"[audio] {e}; falling back to text mode.")
+            text_mode = True
 
-    # #55 D5: startup probes before the voice banner. On device
-    # unavailability, fall back to text mode instead of trying to open
-    # a stream that will tight-loop into [stt chunk source failed] on
-    # every turn. ANTHROPIC_API_KEY is already present from the voice
-    # key check above, so text_loop's own key check is a no-op.
+    # ADR-0008 Decision 2: one registry per process, closed on every
+    # exit path. Empty until the first tool lands (#123), and an empty
+    # registry sends no ``tools`` field.
+    registry = ToolRegistry([])
     try:
-        audio.probe_input_device()
-        audio.probe_output_device()
-    except audio.AudioDeviceUnavailable as e:
-        print(f"[audio] {e}; falling back to text mode.")
-        # #101: load the buffer ONCE — the same instance flows from
-        # ``run`` into whichever loop takes control, including the
-        # voice→text fallback, so there is no double-load of
-        # session.json on first entry here.
+        # #101: load the buffer ONCE — the same instance flows into
+        # whichever loop takes control, including the voice→text
+        # fallback, so there is no double-load of session.json.
         buffer = _init_session_state()
         await _init_memory_db()
         await warm_encoder()
-        return await text_loop(buffer)
-
-    buffer = _init_session_state()
-    await _init_memory_db()
-    await warm_encoder()
-    return await voice_loop(buffer)
+        if text_mode:
+            return await text_loop(buffer, registry)
+        # voice_loop takes the registry when it moves to stream_turn
+        # (later in #122).
+        return await voice_loop(buffer)
+    finally:
+        await registry.aclose()

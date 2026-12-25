@@ -1,0 +1,99 @@
+"""Tests for the suite-wide network guard (``tests/network_guard.py``)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import agent.claude
+import agent.stt
+import agent.tts
+from tests import network_guard
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+async def _use_anthropic():
+    agent.claude._get_client()
+
+
+async def _use_deepgram():
+    agent.stt._get_client()
+
+
+async def _use_elevenlabs():
+    async def _text():
+        yield "Hello."
+
+    async for _ in agent.tts.synthesize(_text()):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("use", "provider"),
+    [
+        (_use_anthropic, "Anthropic"),
+        (_use_deepgram, "Deepgram"),
+        (_use_elevenlabs, "ElevenLabs"),
+    ],
+)
+async def test_unmocked_provider_raises_and_is_recorded(
+    monkeypatch, network_attempts, use, provider
+):
+    monkeypatch.setattr(agent.stt, "_client", None)
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-key")
+    with pytest.raises(network_guard.UnmockedNetworkError, match=provider):
+        await use()
+    assert network_attempts == [provider]
+    network_attempts.clear()  # deliberate attempt; don't fail at teardown
+
+
+async def test_attempt_swallowed_by_agent_code_is_still_recorded(network_attempts):
+    """The classifier catches ``Exception`` and returns None, so the
+    record is the only trace; the fixture's teardown fails on it."""
+    assert await agent.claude.classify_turn_for_memory("I like tea") is None
+    assert network_attempts == ["Anthropic"]
+    network_attempts.clear()
+
+
+@pytest.mark.allow_network
+def test_allow_network_marker_leaves_the_real_client_in_place(monkeypatch):
+    """Constructs a client only; nothing is sent."""
+    import anthropic
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    assert isinstance(agent.claude._get_client(), anthropic.AsyncAnthropic)
+
+
+def test_child_process_dies_on_unmocked_client():
+    """The exit gets past ``except Exception``, which text_loop has."""
+    script = f"""
+import sys
+sys.path.insert(0, {str(_REPO_ROOT)!r})
+from tests.network_guard import install_in_child
+install_in_child()
+import agent.claude
+try:
+    agent.claude._get_client()
+except Exception:
+    pass
+print("survived")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == network_guard.CHILD_EXIT_CODE
+    assert "unmocked Anthropic client" in result.stderr
+    assert "survived" not in result.stdout
+
+
+def test_child_without_the_guard_inherits_a_dead_anthropic_url():
+    """Second layer: a child script that forgets ``install_in_child``."""
+    script = "import anthropic; print(anthropic.AsyncAnthropic(api_key='test-key').base_url)"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.stdout.strip().rstrip("/") == network_guard.DEAD_URL

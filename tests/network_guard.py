@@ -1,0 +1,67 @@
+"""Stop tests from reaching Anthropic, Deepgram or ElevenLabs.
+
+``tests/conftest.py`` applies the guard to every test in the pytest
+process. Monkeypatches do not cross into a subprocess, so a child script
+calls :func:`install_in_child` itself, before it runs agent code.
+
+The guard replaces the names the seams use to reach a provider. A test
+that patches the same name, or the seam's ``_get_client``, overrides it
+as usual.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable
+from types import ModuleType
+
+#: Exit code of a child killed by the guard.
+CHILD_EXIT_CODE = 97
+
+#: Nothing listens on the discard port, so a stray client is refused locally.
+DEAD_URL = "http://127.0.0.1:9"
+
+
+class UnmockedNetworkError(RuntimeError):
+    """A test tried to use a real provider client."""
+
+    def __init__(self, provider: str) -> None:
+        super().__init__(f"unmocked {provider} client in a test; patch the seam")
+
+
+def targets() -> list[tuple[ModuleType, str, str]]:
+    """Return ``(module, attribute, provider)`` for each seam's way out."""
+    import agent.claude
+    import agent.stt
+    import agent.tts
+
+    return [
+        (agent.claude, "AsyncAnthropic", "Anthropic"),
+        (agent.stt, "AsyncDeepgramClient", "Deepgram"),
+        (agent.tts, "ws_connect", "ElevenLabs"),
+    ]
+
+
+def blocker(provider: str, on_attempt: Callable[[str], None]) -> Callable[..., None]:
+    """Return a stand-in that calls ``on_attempt(provider)`` when used."""
+
+    def _blocked(*_args: object, **_kwargs: object) -> None:
+        on_attempt(provider)
+
+    return _blocked
+
+
+def install_in_child() -> None:
+    """Make a real client kill this process with :data:`CHILD_EXIT_CODE`.
+
+    Exits rather than raises: ``text_loop`` catches ``Exception``, so a
+    raised error could end in a normal exit code.
+    """
+
+    def _die(provider: str) -> None:
+        print(UnmockedNetworkError(provider), file=sys.stderr, flush=True)
+        os._exit(CHILD_EXIT_CODE)
+
+    for module, attr, provider in targets():
+        setattr(module, attr, blocker(provider, _die))
