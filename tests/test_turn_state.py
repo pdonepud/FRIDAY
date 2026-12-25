@@ -293,14 +293,19 @@ def test_barge_in_event_not_set_on_other_transitions() -> None:
 
 def test_thinking_to_barge_in_is_legal() -> None:
     """#113: THINKING -> BARGE_IN is a legal edge (press during pre-audio
-    THINKING window cancels immediately). The matching reverse
-    SPEAKING -> THINKING (reserved for #122 tool-round support) must
-    still be rejected."""
+    THINKING window cancels immediately)."""
     assert (TurnState.THINKING, TurnState.BARGE_IN) in _LEGAL_TRANSITIONS
-    # SPEAKING -> THINKING is still illegal — #122 will add it when
-    # tool rounds introduce the in-turn stop-and-resume shape. The
-    # #113 edge is independent of that.
-    assert (TurnState.SPEAKING, TurnState.THINKING) not in _LEGAL_TRANSITIONS
+
+
+def test_speaking_to_thinking_is_legal_and_leaves_barge_in_event_alone() -> None:
+    """#122: a tool round follows speech. The edge must not clear a
+    barge-in signal; the round boundary reads it."""
+    sm = TurnStateMachine()
+    _walk_to(sm, TurnState.SPEAKING)
+    sm.barge_in_event.set()
+    assert sm.transition(TurnState.THINKING, trigger="loop") is True
+    assert sm.current() == TurnState.THINKING
+    assert sm.barge_in_event.is_set()
 
 
 def test_thinking_to_barge_in_accepts_force_trigger() -> None:
@@ -376,13 +381,14 @@ def test_transition_default_payload_is_none() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_legal_transition_set_has_nine_edges() -> None:
+def test_legal_transition_set_has_ten_edges() -> None:
     """The task spec enumerates eight legal transitions; #113 adds one
     (THINKING -> BARGE_IN) for immediate PTT-press cancel during the
-    pre-audio THINKING window. If this count changes, either the spec
+    pre-audio THINKING window, and #122 adds SPEAKING -> THINKING between
+    tool rounds. If this count changes, either the spec
     moved or someone added an edge without updating the ADR / issue —
     this test is the tripwire."""
-    assert len(_LEGAL_TRANSITIONS) == 9
+    assert len(_LEGAL_TRANSITIONS) == 10
 
 
 def test_no_self_transitions_are_legal() -> None:

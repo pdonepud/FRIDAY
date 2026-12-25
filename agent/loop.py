@@ -12,9 +12,9 @@ loop or the other, returning its int exit code.
 The three streaming SDKs (anthropic, deepgram, elevenlabs) each sit
 behind a dedicated seam module per ADR-0003; this file consumes those
 public surfaces unchanged. Both loops share ``agent/claude.py`` as the
-single LLM seam per ADR-0002: ``stream_turn`` for the text REPL
-(token-level text plus tool events, ADR-0008), ``stream_sentences``
-for voice-path sentence-chunking into TTS.
+single LLM seam per ADR-0002: ``stream_turn`` yields token-level text
+plus tool events (ADR-0008). Text mode prints the tokens; voice mode
+splits them into sentences for TTS, one segment per spoken tool round.
 
 ## Conversation state (#101)
 
@@ -25,8 +25,8 @@ the voice-to-text fallback on audio-device unavailability — so there
 is no double-load of ``session.json``.
 
 User and assistant turns are appended as :class:`agent.buffer.Turn`
-objects; ``stream_turn`` / ``stream_sentences`` consume
-``buffer.as_messages()`` at call time. Every ``messages.pop()`` site
+objects; ``stream_turn`` consumes ``buffer.as_messages()`` at call
+time. Every ``messages.pop()`` site
 from #55's error-recovery scaffolding migrates to
 ``buffer.pop_last()`` one-for-one; the recovery structure is
 unchanged.
@@ -71,7 +71,7 @@ import logging
 import os
 import sys
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
 from dotenv import load_dotenv
@@ -83,11 +83,11 @@ from agent.claude import (
     AuthenticationError,
     NetworkError,
     RateLimitError,
-    stream_sentences,
+    _buffer_sentences,
     stream_turn,
 )
 from agent.context import build_messages, warm_encoder
-from agent.events import BargeInEvent, TextDelta, ToolFinished, ToolStarted
+from agent.events import BargeInEvent, TextDelta, ToolFinished, ToolStarted, TurnEnd
 
 # ``_pending_tasks`` is a private module-level attribute of
 # ``agent.memory`` (added in #78) — this loop module is the sole
@@ -111,6 +111,9 @@ from agent.tools import ToolRegistry
 from agent.turn_state import TurnState, TurnStateMachine
 
 _log = logging.getLogger("agent.loop")
+
+#: What ``stream_turn`` yields.
+_TurnEvent = TextDelta | ToolStarted | ToolFinished | TurnEnd
 
 #: Budget for :func:`_drain_classifier_tasks` on clean loop exit.
 #: Short enough to not wedge Ctrl+C shutdown; long enough that a
@@ -244,9 +247,14 @@ async def _tee(src: AsyncIterator[str], collect: list[str]) -> AsyncIterator[str
     Lifted to module scope (not a closure) so a reused ``collect``
     list belongs to each turn's local scope in ``voice_loop`` without
     tripping Ruff's B023 or confusing the GC.
+
+    One call per segment. The separator between tool rounds goes into
+    ``collect`` only, so TTS gets the model's text unchanged.
     """
+    first = True
     async for chunk in src:
-        collect.append(chunk)
+        collect.append(_round_separator(collect, chunk) + chunk if first else chunk)
+        first = False
         yield chunk
 
 
@@ -767,9 +775,10 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
 
 @dataclass(frozen=True)
 class _SegmentOutcome:
-    """How a :func:`_speak_segment` call ended, when it did not raise.
+    """How a segment, or the whole turn, ended when it did not raise.
 
-    All False is a clean playback end. The spoken text is not here:
+    ``no_reply`` means nothing was audible. All False is a clean
+    playback end. The spoken text is not here:
     ``voice_loop`` owns the ``collect`` list, because its handlers need
     the partial text when the segment raises and returns nothing.
     """
@@ -779,25 +788,190 @@ class _SegmentOutcome:
     no_reply: bool
 
 
-async def _speak_segment(
-    sentence_iter: AsyncIterator[str],
+class _TurnSegments:
+    """Split one ``stream_turn`` into the segments Lily speaks.
+
+    A segment ends where a tool is about to run, if there is text to
+    speak first, or at the end of the turn. A tool round without text
+    stays inside the segment, so the turn just keeps THINKING.
+
+    ``stream_turn`` runs a tool only when asked for the event after
+    ``ToolStarted``. A segment stops at that event, so the tool starts
+    when the next segment is first read (ADR-0008 Decision 7).
+    """
+
+    def __init__(self, events: AsyncIterator[_TurnEvent]) -> None:
+        self._events = events
+        self._open: tuple[AsyncIterator[str], ...] = ()
+        #: The current segment stopped in front of a tool, so another
+        #: segment follows it.
+        self.tool_pending = False
+        #: Some segment of this turn reached the speaker.
+        self.audible = False
+
+    def next_segment(self) -> AsyncIterator[str]:
+        """Return the next segment as sentence and clause chunks."""
+        self.tool_pending = False
+        text = self._segment_text()
+        sentences = _buffer_sentences(text)
+        self._open = (sentences, text)
+        return sentences
+
+    async def _segment_text(self) -> AsyncIterator[str]:
+        has_text = False
+        async for event in self._events:
+            if isinstance(event, TextDelta):
+                has_text = has_text or bool(event.text.strip())
+                yield event.text
+            elif isinstance(event, ToolStarted):
+                _log.debug("tool started: %s", event.name)
+                if has_text:
+                    self.tool_pending = True
+                    return
+            elif isinstance(event, ToolFinished):
+                _log.debug("tool finished: %s is_error=%s", event.name, event.is_error)
+
+    async def aclose(self) -> None:
+        """Close the stream, outermost generator first.
+
+        #71: this closes the Anthropic HTTP stream now instead of at GC
+        time. A close error must not replace the turn's own outcome.
+        """
+        for gen in (*self._open, self._events):
+            with contextlib.suppress(Exception):
+                await gen.aclose()
+
+
+def _enter_barge_in(
+    collect: list[str],
+    machine: TurnStateMachine,
+    transcript_store: _TranscriptStore,
+    barge_in_source: list[str],
+) -> bool:
+    """Take the ``-> BARGE_IN`` edge. Return whether Right Alt caused it.
+
+    #108 C2: the source slot tells a PTT press ("force") from a voice
+    barge-in ("flux") in both the trigger and the observer payload.
+    """
+    src = barge_in_source[0]
+    transcript_store.last_elapsed_text = "".join(collect)
+    machine.transition(
+        TurnState.BARGE_IN,
+        trigger=src,
+        payload=BargeInEvent(
+            at=asyncio.get_running_loop().time(),
+            source=src,
+            confidence=None,
+        ),
+    )
+    return src == "force"
+
+
+async def _speak_turn(
+    events: AsyncIterator[_TurnEvent],
     collect: list[str],
     machine: TurnStateMachine,
     transcript_store: _TranscriptStore,
     barge_in_source: list[str],
     press_watcher_task: asyncio.Task[None],
 ) -> _SegmentOutcome:
-    """Speak one stream of sentences: TTS, playback and barge-in.
+    """Speak a whole turn: one segment, plus one per spoken tool round.
 
-    Entered in THINKING. Returns in LISTENING, or in BARGE_IN when
-    interrupted (``_finish_turn`` takes that last edge). Errors propagate
-    to ``voice_loop``'s Phase-5 handlers after the cleanup has run.
-
-    ``voice_loop`` creates ``sentence_iter`` and ``press_watcher_task``,
-    but the ``finally`` here closes and reaps them, to keep the cleanup
-    order from before this was split out (#122). In the comments below,
-    "inner finally" is that ``finally``.
+    Owns the per-turn cleanup. ``press_watcher_task`` lives across all
+    segments and is reaped here, then ``events`` is closed, on every
+    exit path. ``voice_loop`` settles the buffer only after that.
     """
+    current = asyncio.current_task()
+    cancels_before = current.cancelling() if current is not None else 0
+    async with contextlib.aclosing(_TurnSegments(events)) as segments:
+        outcome: _SegmentOutcome | None = None
+        try:
+            while outcome is None:
+                outcome = _after_segment(
+                    await _speak_segment(
+                        segments, collect, machine, transcript_store, barge_in_source
+                    ),
+                    segments,
+                    collect,
+                    machine,
+                    transcript_store,
+                    barge_in_source,
+                    cancels_before,
+                )
+        finally:
+            # Inline await, and the parent-cancel check, for the
+            # reasons given in ``_cancel_child``.
+            _before = _cancel_child(press_watcher_task)
+            with contextlib.suppress(Exception):
+                try:
+                    await press_watcher_task
+                except asyncio.CancelledError:
+                    pass
+            if _parent_cancel_landed(_before):
+                raise asyncio.CancelledError
+    return outcome
+
+
+def _after_segment(
+    outcome: _SegmentOutcome,
+    segments: _TurnSegments,
+    collect: list[str],
+    machine: TurnStateMachine,
+    transcript_store: _TranscriptStore,
+    barge_in_source: list[str],
+    cancels_before: int,
+) -> _SegmentOutcome | None:
+    """Return the turn's outcome, or None if a tool round comes next.
+
+    The round boundary. Playback has drained and the segment's tasks are
+    reaped, but the tool has not started. Synchronous, and ``_speak_turn``
+    goes from here to the next segment's barge-in waiter without
+    suspending, so nothing can slip between the checks and that waiter.
+
+    The press watcher is the only reader of the PTT queue until the
+    turn ends, so this reads its result, ``barge_in_event``, and never
+    the queue. A press the watcher has yet to pick up sets the event one
+    loop step later and cancels the next segment before any audio.
+    """
+    segments.audible = segments.audible or not outcome.no_reply
+    if outcome.barged_in:
+        return outcome
+    if not segments.tool_pending:
+        # A silent last round after a spoken one still has a reply.
+        return replace(outcome, no_reply=not segments.audible)
+    if _parent_cancel_landed(cancels_before):
+        # A Ctrl+C that some cleanup swallowed (the drain in
+        # ``tts.synthesize`` does). Stop before running the tool.
+        raise asyncio.CancelledError
+    if machine.barge_in_event.is_set():
+        force = _enter_barge_in(collect, machine, transcript_store, barge_in_source)
+        return _SegmentOutcome(barged_in=True, force_barge_in=force, no_reply=False)
+    if machine.current() == TurnState.SPEAKING:
+        machine.transition(TurnState.THINKING, trigger="loop")
+    return None
+
+
+async def _speak_segment(
+    segments: _TurnSegments,
+    collect: list[str],
+    machine: TurnStateMachine,
+    transcript_store: _TranscriptStore,
+    barge_in_source: list[str],
+) -> _SegmentOutcome:
+    """Speak the next segment: TTS, playback and barge-in.
+
+    Entered in THINKING. Returns in BARGE_IN when interrupted
+    (``_finish_turn`` takes the edge out of it) and in LISTENING when the
+    turn is over. When a tool comes next, it returns in SPEAKING, or in
+    THINKING if nothing was audible, and ``_after_segment`` decides.
+
+    The tool itself runs in here, inside ``playback_task``, before the
+    segment's first chunk. A press or Ctrl+C in the pre-roll wait
+    therefore cancels it. Errors propagate to ``voice_loop``'s Phase-5
+    handlers after the cleanup has run. In the comments below, "inner
+    finally" is the ``finally`` here.
+    """
+    sentence_iter = segments.next_segment()
     barged_in = False
     # #87: on the empty-stream path (LLM produced nothing
     # speakable) we take THINKING -> LISTENING directly,
@@ -828,14 +1002,7 @@ async def _speak_segment(
     # during the pre-roll window — before it joins
     # phase5_tasks on the SPEAKING branch.
     playback_task: asyncio.Task | None = None
-    # #71: pre-declare upstream iterators so the inner
-    # finally can ``aclose()`` them unconditionally.  On
-    # clean-end both are already exhausted (aclose is a
-    # no-op); on barge-in they are mid-stream and aclose
-    # drives the TTS WebSocket close + Anthropic httpx
-    # stream close synchronously — promoting ADR-0005
-    # line 142's "GC-based cleanup is prompt but non-
-    # deterministic" to deterministic now.
+    # #71: pre-declared so the inner finally can close it.
     synth_iter: AsyncIterator[bytes] | None = None
     # #113 (post-review): playback gate. ``_mark_first_chunk``
     # awaits this before yielding the FIRST non-empty chunk
@@ -933,22 +1100,13 @@ async def _speak_segment(
             # to the first-chunk gate). Take
             # THINKING -> BARGE_IN directly; SPEAKING
             # is never entered. The inner finally
-            # drives aclose() on synth_iter +
-            # sentence_iter so the TTS WebSocket and
-            # the Anthropic httpx stream tear down
-            # synchronously (per ADR-0005 Decision 3).
+            # closes synth_iter and ``_speak_turn``
+            # closes the Claude stream, so both tear
+            # down before the turn ends (per ADR-0005
+            # Decision 3).
             barged_in = True
-            src = barge_in_source[0]
-            _force_barge_in_this_turn = src == "force"
-            transcript_store.last_elapsed_text = "".join(collect)
-            machine.transition(
-                TurnState.BARGE_IN,
-                trigger=src,
-                payload=BargeInEvent(
-                    at=asyncio.get_running_loop().time(),
-                    source=src,
-                    confidence=None,
-                ),
+            _force_barge_in_this_turn = _enter_barge_in(
+                collect, machine, transcript_store, barge_in_source
             )
             if not playback_task.done():
                 playback_task.cancel()
@@ -1017,16 +1175,10 @@ async def _speak_segment(
                 machine.barge_in_event.wait(),
                 name="voice-loop-barge-in-waiter",
             )
-            # #108 C2: the Phase-5 press watcher was
-            # spawned at THINKING entry (#113) and is
-            # still alive. Include it in
-            # ``phase5_tasks`` so the existing drain
-            # handles it uniformly.
             phase5_tasks = (
                 detect_task,
                 playback_task,
                 barge_in_waiter,
-                press_watcher_task,
             )
             done, _pending = await asyncio.wait(
                 {playback_task, barge_in_waiter},
@@ -1042,17 +1194,8 @@ async def _speak_segment(
                 # distinguish PTT-press force from
                 # Flux-detected voice barge-in.
                 barged_in = True
-                src = barge_in_source[0]
-                _force_barge_in_this_turn = src == "force"
-                transcript_store.last_elapsed_text = "".join(collect)
-                machine.transition(
-                    TurnState.BARGE_IN,
-                    trigger=src,
-                    payload=BargeInEvent(
-                        at=asyncio.get_running_loop().time(),
-                        source=src,
-                        confidence=None,
-                    ),
+                _force_barge_in_this_turn = _enter_barge_in(
+                    collect, machine, transcript_store, barge_in_source
                 )
                 # Destructive cancel per ADR-0005
                 # Decision 3.
@@ -1066,19 +1209,14 @@ async def _speak_segment(
                 if playback_task.exception() is not None:
                     raise playback_task.exception()
                 transcript_store.last_elapsed_text = "".join(collect)
-                machine.transition(TurnState.LISTENING, trigger="loop")
+                if not segments.tool_pending:
+                    machine.transition(TurnState.LISTENING, trigger="loop")
         else:
             # Empty-stream path: audio.playback
             # consumed the whole synth iterator
             # without observing a chunk, OR it
             # raised before any chunk arrived.
-            # Drain the waiter inline so the inner
-            # finally's guard sees ``done()`` and
-            # skips re-cancel.
-            if not first_chunk_waiter.done():
-                first_chunk_waiter.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await first_chunk_waiter
+            # The inner finally reaps first_chunk_waiter.
             # If playback raised, surface it — the
             # outer Phase-5 typed-exception handlers
             # own the recovery (net / tts / etc).
@@ -1093,24 +1231,21 @@ async def _speak_segment(
             # parity with the SIGINT / net / tts
             # recoverable aborts below (L583-644 of
             # pre-#87 loop.py).
+            # With a tool still to run, stay THINKING.
             no_reply = True
-            machine.transition(TurnState.LISTENING, trigger="loop")
+            if not segments.tool_pending:
+                machine.transition(TurnState.LISTENING, trigger="loop")
     finally:
         # #113 (post-review fix B): a cancel aimed at
         # ``voice_loop`` itself can land while we are
         # awaiting one of the children this finally
-        # reaps. For the two sites this PR added
-        # (``barge_in_waiter_pre`` and
-        # ``press_watcher_task``) we snapshot
+        # reaps. At each site we snapshot
         # ``cancelling()`` via ``_cancel_child``,
         # await the child inline, and OR
         # ``_parent_cancel_landed`` into a flag.
-        # All the remaining cleanup still runs
-        # (playback_task, phase5_tasks drain,
-        # synth_iter + sentence_iter aclose,
-        # barge_in_mic.aclose); the flag is
-        # re-raised as ``CancelledError`` at the
-        # end of the finally.
+        # All the remaining cleanup still runs; the
+        # flag is re-raised as ``CancelledError`` at
+        # the end of the finally.
         parent_cancelled = False
         # CR #92 F2: pre-roll playback_task cleanup —
         # on a SIGINT (or any exception) between
@@ -1157,9 +1292,8 @@ async def _speak_segment(
         # #87: first_chunk_waiter cleanup — guarded by
         # ``is not None`` so an exception before its
         # create_task doesn't trip, and ``not done()``
-        # so the empty-stream path (which already
-        # drained it inline) + the normal path (where
-        # it fired naturally) both avoid double-cancel.
+        # so the normal path (where it fired naturally)
+        # avoids a double-cancel.
         #
         # #113 (post-review finding 2): parent-cancel
         # preservation — same pattern as playback_task
@@ -1209,32 +1343,6 @@ async def _speak_segment(
                 pass
             if _parent_cancel_landed(_before):
                 parent_cancelled = True
-        # #113: press_watcher_task cleanup when it is
-        # NOT already in phase5_tasks (i.e., SPEAKING
-        # was never entered). The SPEAKING branch
-        # includes it in phase5_tasks so the drain
-        # loop below handles it uniformly; the
-        # THINKING-origin pre-roll cancel path, the
-        # boundary-race cancel path, and the
-        # empty-stream path all leave it standalone.
-        # The task either returned on PRESSED (done)
-        # or is still awaiting the queue (cancel +
-        # await). ``contextlib.suppress(Exception)``
-        # keeps the pre-fix defensive swallow for a
-        # watcher that raises a non-CancelledError
-        # exception (not possible today — the walker
-        # is not structured to raise), without a new
-        # BLE001 ignore. The inline-await rationale
-        # above applies here too.
-        if press_watcher_task is not None and press_watcher_task not in phase5_tasks:
-            with contextlib.suppress(Exception):
-                _before = _cancel_child(press_watcher_task)
-                try:
-                    await press_watcher_task
-                except asyncio.CancelledError:
-                    pass
-                if _parent_cancel_landed(_before):
-                    parent_cancelled = True
         # Drain phase5_tasks on the SPEAKING path.
         # Empty-stream path leaves phase5_tasks as
         # () so this loop is a no-op there. detect_task
@@ -1242,10 +1350,13 @@ async def _speak_segment(
         # dead Flux session during SPEAKING is
         # recoverable (user hears Lily, loses only
         # the barge-in capability for that turn).
-        for t in phase5_tasks:
-            if not t.done():
-                t.cancel()
-        for t in phase5_tasks:
+        #
+        # Cancel all of them before awaiting any. Each
+        # is cancelled once only: a second cancel would
+        # interrupt a playback that is closing its
+        # PortAudio stream.
+        _befores = [_cancel_child(t) for t in phase5_tasks]
+        for t, _before in zip(phase5_tasks, _befores, strict=True):
             try:
                 await t
             except asyncio.CancelledError:
@@ -1257,27 +1368,16 @@ async def _speak_segment(
                 # exceptions have already been
                 # surfaced via the done-set check or
                 # cancel propagation.
-        # #71 / ADR-0005 Decision 3: explicit aclose
-        # chain on upstream iterators.  Without this,
-        # synth_iter's WebSocket and sentence_iter's
-        # httpx stream stay open until voice_loop's
-        # next iteration overwrites the local
-        # references — GC-prompt but not synchronous.
-        # Draining them here makes resource cleanup
-        # deterministic across both the barge-in path
-        # (iterators mid-stream) and the clean-end
-        # path (iterators already exhausted; aclose
-        # is a safe no-op).  Order: synth_iter first
-        # so TTS's sender/receiver tasks + WS close
-        # fire before we close the upstream LLM
-        # stream, mirroring the destruction order a
-        # natural end-of-stream would have taken.
+            if _parent_cancel_landed(_before):
+                parent_cancelled = True
+        # #71 / ADR-0005 Decision 3: close the TTS
+        # WebSocket now, not when GC gets to it. A safe
+        # no-op on the clean-end path. ``_speak_turn``
+        # closes the Claude stream after this, the order
+        # a natural end of stream would have taken.
         if synth_iter is not None:
             with contextlib.suppress(Exception):
                 await synth_iter.aclose()
-        if sentence_iter is not None:
-            with contextlib.suppress(Exception):
-                await sentence_iter.aclose()
         # Explicit aclose so the RawInputStream inside
         # audio.capture() releases now, not at async-
         # generator finalization time (which can be
@@ -1288,7 +1388,7 @@ async def _speak_segment(
             with contextlib.suppress(Exception):
                 await barge_in_mic.aclose()
         # #113 (post-review fix B): re-raise a parent
-        # cancel that landed during one of the two
+        # cancel that landed during one of the
         # cleanup sites above, now that every other
         # finally step has completed. The outer
         # ``except asyncio.CancelledError`` handles
@@ -1310,7 +1410,7 @@ def _finish_turn(
     buffer: ConversationBuffer,
     barge_in_source: list[str],
 ) -> bool:
-    """Settle the buffer after :func:`_speak_segment` returned.
+    """Settle the buffer after :func:`_speak_turn` returned.
 
     Returns whether a forced barge-in happened this turn, for the
     per-turn drain in ``voice_loop``.
@@ -1318,15 +1418,15 @@ def _finish_turn(
     A plain function rather than code after the ``await`` in
     ``voice_loop``: on Python 3.11, coverage.py stops recording the
     awaiting function when the awaited coroutine was last resumed by a
-    cancelled child and then returns, which the segment's cleanup does.
+    cancelled child and then returns, which the turn's cleanup does.
     """
     _force_barge_in_this_turn = outcome.force_barge_in
     # #113 (post-review finding 1): the inner-finally
     # cleanup still ``await``s a handful of children
     # (``first_chunk_waiter``, ``barge_in_waiter_pre``,
-    # ``press_watcher_task``, ``phase5_tasks``,
-    # ``synth_iter.aclose``, ``sentence_iter.aclose``,
-    # ``barge_in_mic.aclose``). A PRESSED delivered to
+    # ``phase5_tasks``, ``synth_iter.aclose``,
+    # ``barge_in_mic.aclose``) before ``_speak_turn``
+    # reaps the watcher. A PRESSED delivered to
     # the pump during any of those awaits is consumed
     # by ``_watch_press_mid_turn`` before cancellation,
     # which writes ``"force"`` into ``barge_in_source``
@@ -1362,8 +1462,8 @@ def _finish_turn(
     if outcome.barged_in:
         # BARGE_IN -> LISTENING fires after the inner
         # finally drives the destructive cancel
-        # (playback_task cancellation + synth_iter /
-        # sentence_iter aclose per ADR-0005 Decision 3).
+        # (playback_task cancellation + synth_iter and
+        # Claude stream close per ADR-0005 Decision 3).
         machine.transition(TurnState.LISTENING, trigger="loop")
         print("\n[barged in]")
         # Discard the pending user turn (option a).
@@ -1390,12 +1490,13 @@ def _finish_turn(
     return _force_barge_in_this_turn
 
 
-async def voice_loop(buffer: ConversationBuffer) -> int:
+async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     """Tier-3 push-to-talk pipeline. ``run()`` dispatches here by default.
 
     One turn: PRESSED → ``audio.capture`` → ``stt.transcribe`` →
-    (empty? short-circuit) → ``claude.stream_sentences`` →
+    (empty? short-circuit) → ``claude.stream_turn`` →
     ``tts.synthesize`` → ``audio.playback`` → back to PRESSED wait.
+    When Claude uses a tool, the last three repeat per spoken round.
     One ``ptt.events()`` iterator is held for the whole loop and
     drained by a long-lived ``_ptt_pump`` task into an
     ``asyncio.Queue``; a per-turn ``_watch_release`` task consumes
@@ -1411,7 +1512,8 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
             same error on the next ``_next_press`` call).
 
     Assumes ``run()`` has already loaded ``.env`` and verified all
-    three keys are present.
+    three keys are present. ``run()`` also owns ``registry``'s
+    lifecycle; this loop only reads it.
     """
     print(_VOICE_BANNER)
     # #72 commit 3: voice_loop is the single owner of the state
@@ -1447,16 +1549,9 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
             # the finally always sees a bound name even if the inner
             # try exits before the SPEAKING-barged_in branch runs.
             _force_barge_in_this_turn: bool = False
-            # #113 (post-review finding 1b): pre-declare
-            # ``press_watcher_task`` so the per-turn finally can
-            # structurally reap it even on exit paths that never
-            # reach L993 (e.g. STT error in Phase 2 → ``continue``)
-            # or that raise before the L1045 nested try is entered
-            # (e.g. ``build_messages`` raising NetworkError). The
-            # inner finally at L1241 pairs with the L1045 nested
-            # try, NOT the outer L978 try — so it does not cover
-            # pre-nested-try Phase-5 exceptions. See the per-turn
-            # finally's reap below.
+            # #113 (post-review finding 1b): pre-declared so the
+            # per-turn finally can reap it on every exit path,
+            # including an STT error before it is spawned.
             press_watcher_task: asyncio.Task[None] | None = None
             # --- Phase 1: idle wait for PRESSED --------------------
             if resume_capture:
@@ -1583,8 +1678,9 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 # BARGE_IN -> LISTENING on confirmed barge-in (TTS
                 # cancel per ADR-0005 Decision 3 —
                 # ``playback_task.cancel()`` tears down the PortAudio
-                # stream (#55) and the inner finally aclose()s
-                # synth_iter + sentence_iter (#71)). Error paths route back
+                # stream (#55), then synth_iter and the Claude stream
+                # are closed (#71)). SPEAKING -> THINKING fires between
+                # tool rounds (ADR-0008 Decision 7). Error paths route back
                 # to LISTENING via _recover_to_listening_from_phase5.
                 #
                 # #113: clear ``barge_in_event`` at per-turn start so a
@@ -1606,20 +1702,9 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                 machine.barge_in_event.clear()
                 machine.transition(TurnState.THINKING, trigger="loop")
                 try:
-                    # #113 (post-review): spawn the press watcher
-                    # INSIDE the try so the same inner ``finally``
-                    # (``agent/loop.py:1174-end``) that reaps every
-                    # other pre-roll task structurally covers it too.
-                    # Today the "spawn above the try" placement also
-                    # reaps correctly on any exception from
-                    # ``build_messages`` or below: the exception
-                    # propagates through this ``try``'s ``finally``,
-                    # which runs the ``press_watcher_task not in
-                    # phase5_tasks`` cancel+await block. The fix is
-                    # therefore defensive — it removes a hidden
-                    # precondition (no ``await`` between the old
-                    # spawn site and ``try:``) rather than patching
-                    # an active leak.
+                    # #113: one press watcher per turn, spawned before
+                    # context assembly. ``_speak_turn`` reaps it; the
+                    # per-turn finally does if ``build_messages`` raises.
                     press_watcher_task = asyncio.create_task(
                         _watch_press_mid_turn(
                             ptt_queue,
@@ -1635,12 +1720,11 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     # Replaces the ad-hoc #101 CR R2
                     # ``_as_user_first_messages`` strip.
                     assembled_system, assembled_messages = await build_messages(
-                        transcript, buffer, SYSTEM_PROMPT
+                        transcript, buffer, SYSTEM_PROMPT, tool_schemas=registry.spec_for_claude()
                     )
-                    sentence_iter = stream_sentences(assembled_messages, assembled_system)
                     _force_barge_in_this_turn = _finish_turn(
-                        await _speak_segment(
-                            sentence_iter,
+                        await _speak_turn(
+                            stream_turn(assembled_messages, assembled_system, registry),
                             collect,
                             machine,
                             transcript_store,
@@ -1759,35 +1843,12 @@ async def voice_loop(buffer: ConversationBuffer) -> int:
                     watcher_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher_task
-                # #113 (post-review finding 1b): structural per-turn
-                # reap of ``press_watcher_task``. CodeRabbit flagged
-                # that the inner ``finally`` at ``agent/loop.py:1241``
-                # pairs with the NESTED ``try`` at ``agent/loop.py:1045``
-                # (both at col 20), not the outer ``try`` at
-                # ``agent/loop.py:978`` — so a Phase-5 exception raised
-                # BEFORE the nested try is entered (``build_messages``
-                # at L1007 is the one that matters: it can raise
-                # ``NetworkError`` after press_watcher_task is already
-                # spawned at L993) never runs the inner finally, and
-                # the press watcher stays blocked on
-                # ``ptt_queue.get()``. The per-turn finally always
-                # runs, so reaping here closes the gap uniformly.
-                # Idempotent: if the inner finally already reaped
-                # the watcher, ``done()`` is True and the cancel is
-                # a no-op. The ``_cancel_child`` + inline-await +
-                # ``_parent_cancel_landed`` pattern preserves a parent
-                # cancel landing on this await (re-raised at the end
-                # of the finally below). ``suppress(Exception)``
-                # wrapping the ``try/except CancelledError`` keeps
-                # the pre-fix defensive swallow for a watcher that
-                # raises a non-CancelledError exception (not possible
-                # today — ``_watch_press_mid_turn`` is not structured
-                # to raise — but preserved for parity with the inner
-                # finally's press-watcher reap at L1337-1348). The
-                # inline-await rationale (coverage tracer
-                # "trace-changed" warning when awaiting through an
-                # async helper inside a finally with an exception in
-                # flight) applies here too.
+                # #113 (post-review finding 1b): ``_speak_turn`` reaps
+                # ``press_watcher_task``, but never runs when
+                # ``build_messages`` raises, so the watcher would stay
+                # blocked on ``ptt_queue.get()``. A no-op when it is
+                # already done. Same inline-await and parent-cancel
+                # pattern as every other reap (see ``_cancel_child``).
                 _per_turn_parent_cancelled = False
                 if press_watcher_task is not None and not press_watcher_task.done():
                     _before = _cancel_child(press_watcher_task)
@@ -1959,8 +2020,6 @@ async def run() -> int:
         await warm_encoder()
         if text_mode:
             return await text_loop(buffer, registry)
-        # voice_loop takes the registry when it moves to stream_turn
-        # (later in #122).
-        return await voice_loop(buffer)
+        return await voice_loop(buffer, registry)
     finally:
         await registry.aclose()

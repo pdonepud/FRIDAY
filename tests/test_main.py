@@ -43,10 +43,17 @@ _CHILD = textwrap.dedent(
     import agent.session
     import agent.stt
     import agent.tts
+    from agent.events import TextDelta, TurnEnd
+
+    def _patch(owner, name, value):
+        # A renamed internal must fail here, not run unmocked and hang.
+        if not hasattr(owner, name):
+            sys.exit(f"test_main: {owner!r} has no {name!r}; update the patch")
+        setattr(owner, name, value)
 
     # Each module holds its own binding of get_data_dir.
     for module in (agent.paths, agent.memory, agent.session):
-        module.get_data_dir = lambda: data_dir
+        _patch(module, "get_data_dir", lambda: data_dir)
 
     async def _noop(*_args, **_kwargs):
         return None
@@ -89,13 +96,14 @@ _CHILD = textwrap.dedent(
 
     replies = 0
 
-    async def _sentences(*_args, **_kwargs):
+    async def _stream_turn(_messages, _system, _registry):
         global replies
         replies += 1
         if replies == 2:
             _sigint()
             await _never()
-        yield "First answer."
+        yield TextDelta("First answer.")
+        yield TurnEnd("end_turn")
 
     async def _synthesize(text_chunks):
         async for _ in text_chunks:
@@ -107,21 +115,21 @@ _CHILD = textwrap.dedent(
         await real_aclose(self)
         print("<registry closed>")
 
-    agent.memory.classify_turn_for_memory = _noop
-    agent.loop.warm_encoder = _noop
+    _patch(agent.memory, "classify_turn_for_memory", _noop)
+    _patch(agent.loop, "warm_encoder", _noop)
     # Skip tiktoken: a cold cache would download the vocab.
-    agent.context._encoder_available = False
-    agent.loop._drain_ptt_queue = _drain_ptt_queue
-    agent.loop.stream_sentences = _sentences
-    agent.loop.ToolRegistry.aclose = _aclose
-    agent.audio.probe_input_device = lambda *a, **kw: None
-    agent.audio.probe_output_device = lambda *a, **kw: None
-    agent.audio.capture = _no_chunks
-    agent.audio.playback = _drain
-    agent.ptt.events = _events
-    agent.stt.transcribe = _transcribe
-    agent.stt.detect_barge_in = _never
-    agent.tts.synthesize = _synthesize
+    _patch(agent.context, "_encoder_available", False)
+    _patch(agent.loop, "_drain_ptt_queue", _drain_ptt_queue)
+    _patch(agent.loop, "stream_turn", _stream_turn)
+    _patch(agent.loop.ToolRegistry, "aclose", _aclose)
+    _patch(agent.audio, "probe_input_device", lambda *a, **kw: None)
+    _patch(agent.audio, "probe_output_device", lambda *a, **kw: None)
+    _patch(agent.audio, "capture", _no_chunks)
+    _patch(agent.audio, "playback", _drain)
+    _patch(agent.ptt, "events", _events)
+    _patch(agent.stt, "transcribe", _transcribe)
+    _patch(agent.stt, "detect_barge_in", _never)
+    _patch(agent.tts, "synthesize", _synthesize)
 
     sys.argv = ["agent"]
     runpy.run_module("agent", run_name="__main__")

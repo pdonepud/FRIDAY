@@ -112,14 +112,15 @@ def _neutralize_loop_wirings_101(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _token_fakes_drive_stream_turn(monkeypatch):
-    """Let tests that patch ``agent.loop.stream_tokens`` drive ``stream_turn``.
+    """Let the pre-#122 stream fakes drive ``stream_turn``.
 
-    #122 moved ``text_loop`` from ``stream_tokens`` to ``stream_turn``.
-    This adapter turns each token from a test's fake into a
-    ``TextDelta``, so the pre-#122 text tests keep their fakes and
-    assertions, which is the empty-registry parity proof. ``agent.loop`` no longer
-    has a ``stream_tokens`` name; it exists only as this adapter's hook.
-    New tests patch ``agent.loop.stream_turn`` directly.
+    #122 moved both loops to ``stream_turn``. This adapter turns each
+    chunk from a test's ``agent.loop.stream_tokens`` (text) or
+    ``agent.loop.stream_sentences`` (voice) fake into a ``TextDelta``, so
+    the older tests keep their fakes and assertions, which is the
+    empty-registry parity proof. ``agent.loop`` no longer has either
+    name; they exist only as this adapter's hooks. New tests patch
+    ``agent.loop.stream_turn`` directly (voice: ``_VoiceRig``).
     """
     import agent.loop as _loop
 
@@ -127,14 +128,33 @@ def _token_fakes_drive_stream_turn(monkeypatch):
         raise AssertionError("test reached Claude without patching a stream fake")
 
     monkeypatch.setattr(_loop, "stream_tokens", _unpatched, raising=False)
+    monkeypatch.setattr(_loop, "stream_sentences", _unpatched, raising=False)
 
-    async def _adapter(messages, system, registry=None):
-        async with contextlib.aclosing(_loop.stream_tokens(messages, system)) as tokens:
-            async for token in tokens:
-                yield TextDelta(token)
+    def _voice_fake():
+        return _loop.stream_sentences is not _unpatched
+
+    async def _as_events(chunks):
+        async with contextlib.aclosing(chunks):
+            async for chunk in chunks:
+                yield TextDelta(chunk)
         yield TurnEnd("end_turn")
 
+    def _adapter(messages, system, registry=None):
+        # Calls the fake right away, as the loops used to.
+        fake = _loop.stream_sentences if _voice_fake() else _loop.stream_tokens
+        return _as_events(fake(messages, system))
+
     monkeypatch.setattr(_loop, "stream_turn", _adapter)
+
+    # A stream_sentences fake already yields sentences. Splitting them
+    # again would hold each one back until the next arrives.
+    real_split = _loop._buffer_sentences
+
+    async def _split_unless_faked(tokens):
+        async for chunk in tokens if _voice_fake() else real_split(tokens):
+            yield chunk
+
+    monkeypatch.setattr(_loop, "_buffer_sentences", _split_unless_faked)
 
 
 # --- Fake async-iterator helpers ----------------------------------------
@@ -2457,7 +2477,7 @@ async def test_voice_loop_appends_user_turn_to_buffer(monkeypatch):
     # voice_loop exits code 2 when the PTT event stream exhausts
     # after the scripted events — that's the expected test-driven
     # termination for the voice_loop smoke tests here.
-    await voice_loop(buffer)
+    await voice_loop(buffer, ToolRegistry([]))
 
     user_turns = [t for t in buffer if t.role == "user"]
     assert any(t.content == "hi from voice" for t in user_turns)
@@ -2481,7 +2501,7 @@ async def test_voice_loop_mid_stream_failure_pops_last_user_turn(monkeypatch):
 
     from agent.loop import voice_loop
 
-    await voice_loop(buffer)
+    await voice_loop(buffer, ToolRegistry([]))
 
     # The failed user Turn got popped; buffer empty.
     assert list(buffer) == []
@@ -2570,7 +2590,7 @@ async def test_voice_loop_fires_process_turn_for_memory_with_prior_assistant(
 
     from agent.loop import voice_loop
 
-    await voice_loop(buffer)
+    await voice_loop(buffer, ToolRegistry([]))
 
     assert len(calls) >= 1
     first = calls[0]
@@ -4394,7 +4414,7 @@ async def test_voice_mode_build_messages_error_reaps_press_watcher(monkeypatch, 
         stt_results=["turn 1"],
     )
 
-    async def _flaky_build(user, buffer, system):
+    async def _flaky_build(user, buffer, system, *, tool_schemas=()):
         build_calls["n"] += 1
         # Prove the watcher is actually blocked on
         # ``await ptt_queue.get()`` before the exception fires.
@@ -5587,7 +5607,7 @@ async def test_voice_mode_parent_cancel_in_per_turn_finally_propagates(monkeypat
         stt_results=["turn 1"],
     )
 
-    async def _flaky_build(user, buffer, system):
+    async def _flaky_build(user, buffer, system, *, tool_schemas=()):
         raise NetworkError("crash")
 
     monkeypatch.setattr("agent.loop.build_messages", _flaky_build)
@@ -5847,6 +5867,8 @@ class _StubTool:
 def _script_turns(monkeypatch, *turns):
     """Patch ``agent.loop.stream_turn`` with one scripted event list per call.
 
+    A coroutine function in a script is awaited in place: put one between
+    ``ToolStarted`` and ``ToolFinished`` to stand for the running tool.
     Returns the ``(messages, system, registry)`` tuple of every call.
     """
     calls: list[tuple] = []
@@ -5855,7 +5877,10 @@ def _script_turns(monkeypatch, *turns):
     async def _fake(messages, system, registry=None):
         calls.append(([dict(m) for m in messages], system, registry))
         for event in next(scripts):
-            yield event
+            if callable(event):
+                await event()
+            else:
+                yield event
 
     monkeypatch.setattr("agent.loop.stream_turn", _fake)
     return calls
@@ -6071,8 +6096,7 @@ async def test_run_builds_one_registry_and_closes_it(monkeypatch, path, outcome)
     assert len(built) == 1
     assert built[0].names() == []
     assert closed == built
-    args = () if path == "voice" else (built[0],)
-    assert entered == [("voice" if path == "voice" else "text", args, [])]
+    assert entered == [("voice" if path == "voice" else "text", (built[0],), [])]
 
 
 async def test_run_closes_registry_when_startup_fails(monkeypatch):
@@ -6148,3 +6172,687 @@ async def test_text_loop_empty_reply_still_runs_memory_writer(monkeypatch):
 
     assert written == ["remember that I like tea"]
     assert list(buffer) == []
+
+
+# =================================================================
+# #122 — voice_loop: tool rounds
+# =================================================================
+
+
+class _VoiceRig:
+    """``run()`` in voice mode over scripted ``stream_turn`` rounds.
+
+    ``log`` records, in order: state edges (``"SPEAKING>THINKING"``),
+    audio (``"play:<text>"``, then ``"drained"``), ``"detect on/off"``,
+    ``"watch on/off"``, ``"mic closed"``, ``"tool on/done/off"`` and
+    ``"turn end"``. ``on[entry]`` runs once, synchronously, the first time
+    that entry is logged, which is how a test acts at an exact point.
+
+    Turn 1 starts with a tap of Right Alt. The PTT stream ends after the
+    last scripted turn, so ``run()`` returns 2.
+    """
+
+    def __init__(self, monkeypatch, *turns, real_audio=False):
+        import agent.loop as _loop
+        from agent import claude
+
+        self.log: list[str] = []
+        self.on: dict = {}
+        self.main: asyncio.Task | None = None
+        self.ptt_queue: asyncio.Queue | None = None
+        self.barge_in_event: asyncio.Event | None = None
+        self.buffer = ConversationBuffer()
+        self.listens = 0
+        self._closed_streams = 0
+        rig = self
+
+        _set_voice_argv(monkeypatch)
+        _set_all_keys(monkeypatch)
+        monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+        monkeypatch.setattr("agent.loop.load_session", lambda path: rig.buffer)
+
+        all_done = asyncio.Event()
+        real_synthesize, real_playback = tts.synthesize, audio.playback
+        # Decision 52: everything below overrides these mocks.
+        _install_108_voice_mocks(
+            monkeypatch,
+            ptt_script=[
+                ("yield", ptt.PTTEvent.PRESSED),
+                ("yield", ptt.PTTEvent.RELEASED),
+                ("wait", all_done),
+            ],
+            stt_results=[],
+        )
+        monkeypatch.setattr("agent.loop._buffer_sentences", claude._buffer_sentences)
+        self.calls = _script_turns(monkeypatch, *turns)
+
+        async def _transcribe(_chunks, _release):
+            rig.main = asyncio.current_task()
+            rig.listens += 1
+            return f"question {rig.listens}"
+
+        monkeypatch.setattr("agent.stt.transcribe", _transcribe)
+
+        class _TappedMachine(TurnStateMachine):
+            def __init__(self):
+                super().__init__()
+                rig.barge_in_event = self.barge_in_event
+                self.on_change(lambda f, t, _trig, _p: rig.note(f"{f.name}>{t.name}"))
+
+        monkeypatch.setattr("agent.loop.TurnStateMachine", _TappedMachine)
+
+        async def _synthesize(text_chunks):
+            async for text in text_chunks:
+                yield text.encode()
+
+        async def _playback(chunks, *_a, **_kw):
+            async for chunk in chunks:
+                rig.note(f"play:{chunk.decode()}")
+            await asyncio.sleep(0)
+            rig.note("drained")
+
+        monkeypatch.setattr("agent.tts.synthesize", real_synthesize if real_audio else _synthesize)
+        monkeypatch.setattr("agent.audio.playback", real_playback if real_audio else _playback)
+
+        async def _detect(_mic, _event, **_kw):
+            rig.note("detect on")
+            try:
+                await asyncio.Event().wait()
+            finally:
+                rig.note("detect off")
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr("agent.stt.detect_barge_in", _detect)
+
+        class _Mic:
+            async def aclose(self):
+                rig.note("mic closed")
+                # Swallow a cancel, as the drain in tts.synthesize does.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+
+        monkeypatch.setattr("agent.audio.capture", lambda *a, **kw: _Mic())
+
+        real_watch = _loop._watch_press_mid_turn
+
+        async def _watch(queue, event, source):
+            rig.ptt_queue = queue
+            rig.note("watch on")
+            try:
+                await real_watch(queue, event, source)
+            finally:
+                rig.note("watch off")
+
+        monkeypatch.setattr("agent.loop._watch_press_mid_turn", _watch)
+
+        real_drain = _loop._drain_ptt_queue
+
+        def _drain(queue, held):
+            result = real_drain(queue, held)
+            rig.note("turn end")
+            if rig.log.count("turn end") == len(turns):
+                all_done.set()
+            return result
+
+        monkeypatch.setattr("agent.loop._drain_ptt_queue", _drain)
+
+    def note(self, entry: str) -> None:
+        self.log.append(entry)
+        hook = self.on.pop(entry, None)
+        if hook is not None:
+            hook()
+
+    def key(self, *events) -> None:
+        """Queue PTT events exactly where the pump would put them."""
+        for event in events:
+            self.ptt_queue.put_nowait(event)
+
+    async def tool(self) -> None:
+        """A tool that runs for a few loop steps."""
+        self.note("tool on")
+        try:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.note("tool done")
+        finally:
+            self.note("tool off")
+
+    def edges(self) -> list[str]:
+        return [e for e in self.log if ">" in e]
+
+    def played(self) -> list[str]:
+        return [e.removeprefix("play:") for e in self.log if e.startswith("play:")]
+
+    def turns(self) -> list[tuple[str, str]]:
+        return [(t.role, t.content) for t in self.buffer]
+
+
+_PRESS, _RELEASE = ptt.PTTEvent.PRESSED, ptt.PTTEvent.RELEASED
+
+
+def _round(before, tool, after):
+    """One tool call with the given text on either side of it."""
+    return [
+        *map(TextDelta, before),
+        ToolStarted("lookup"),
+        tool,
+        ToolFinished("lookup", False),
+        *map(TextDelta, after),
+        TurnEnd("end_turn"),
+    ]
+
+
+def _tool_turn_rig(monkeypatch, *more_turns, before=("Let me check.",), after=("Two are due.",)):
+    """A rig whose first turn speaks, runs a tool and speaks again."""
+    script: list = []
+    rig = _VoiceRig(monkeypatch, script, *more_turns)
+    script.extend(_round(before, rig.tool, after))
+    return rig
+
+
+_PLAIN_TURN = (TextDelta("Fine."), TurnEnd("end_turn"))
+_CANCELLED_IN_THINKING = ["SPEAKING>THINKING", "THINKING>BARGE_IN", "BARGE_IN>LISTENING"]
+
+
+async def test_voice_tool_turn_edges_order_and_buffer(monkeypatch, capsys):
+    """The whole path of a two-round turn. The tool starts only after the
+    acknowledgement has drained and SPEAKING is over; each round gets its
+    own detector, live until its audio ends; one watcher spans the turn."""
+    rig = _tool_turn_rig(monkeypatch)
+    assert await _run_voice_until_done() == 2
+
+    assert rig.log == [
+        "IDLE>LISTENING",
+        "LISTENING>THINKING",
+        "watch on",
+        "THINKING>SPEAKING",
+        "play:Let me check.",
+        "detect on",
+        "drained",
+        "detect off",
+        "mic closed",
+        "SPEAKING>THINKING",
+        "tool on",
+        "tool done",
+        "tool off",
+        "THINKING>SPEAKING",
+        "play:Two are due.",
+        "detect on",
+        "drained",
+        "SPEAKING>LISTENING",
+        "detect off",
+        "mic closed",
+        "watch off",
+        "turn end",
+    ]
+    assert rig.turns() == [("user", "question 1"), ("assistant", "Let me check. Two are due.")]
+    out = capsys.readouterr().out
+    for marker in ("[no reply]", "[barged in]", "[stopped]", "[err]"):
+        assert marker not in out
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "stored"),
+    [
+        (["One."], ["Two."], "One. Two."),
+        (["One. "], ["Two."], "One. Two."),
+        (["One."], ["\nTwo."], "One.\nTwo."),
+    ],
+)
+async def test_voice_round_separator_is_stored_not_spoken(monkeypatch, before, after, stored):
+    rig = _tool_turn_rig(monkeypatch, before=before, after=after)
+    await _run_voice_until_done()
+    assert rig.turns()[-1] == ("assistant", stored)
+    assert rig.played() == [*before, *after]
+
+
+@pytest.mark.parametrize("before", [(), (" ",)], ids=["no_text", "whitespace"])
+async def test_voice_silent_tool_round_stays_thinking(monkeypatch, before):
+    """No text before the tool: nothing to play, no edge to take."""
+    rig = _tool_turn_rig(monkeypatch, before=before)
+    await _run_voice_until_done()
+    assert rig.edges() == [
+        "IDLE>LISTENING",
+        "LISTENING>THINKING",
+        "THINKING>SPEAKING",
+        "SPEAKING>LISTENING",
+    ]
+    assert rig.log.index("tool off") < rig.log.index("THINKING>SPEAKING")
+    assert rig.turns()[-1] == ("assistant", "".join(before) + "Two are due.")
+
+
+async def test_voice_three_tool_rounds_share_one_watcher(monkeypatch):
+    """The round cap's worth of tools, each after a spoken line."""
+    script: list = []
+    rig = _VoiceRig(monkeypatch, script)
+    for n in range(3):
+        script += _round([f"Step {n}."], rig.tool, [])[:-1]
+    script += [TextDelta("Done."), TurnEnd("end_turn")]
+    await _run_voice_until_done()
+
+    assert rig.edges()[2:] == ["THINKING>SPEAKING", "SPEAKING>THINKING"] * 3 + [
+        "THINKING>SPEAKING",
+        "SPEAKING>LISTENING",
+    ]
+    assert rig.log.count("watch on") == rig.log.count("watch off") == 1
+    assert rig.log.index("watch off") > rig.log.index("SPEAKING>LISTENING")
+    assert rig.turns()[-1] == ("assistant", "Step 0. Step 1. Step 2. Done.")
+
+
+async def test_voice_silent_last_round_keeps_the_spoken_reply(monkeypatch, capsys):
+    rig = _tool_turn_rig(monkeypatch, after=())
+    await _run_voice_until_done()
+    assert rig.edges()[-2:] == ["SPEAKING>THINKING", "THINKING>LISTENING"]
+    assert rig.turns()[-1] == ("assistant", "Let me check.")
+    assert "[no reply]" not in capsys.readouterr().out
+
+
+async def test_voice_nothing_audible_all_turn_is_no_reply(monkeypatch, capsys):
+    """Text in both rounds, but TTS made no audio from either: the user
+    heard nothing, so neither turn is stored."""
+    rig = _tool_turn_rig(monkeypatch)
+
+    async def _mute(text_chunks):
+        async for _ in text_chunks:
+            yield b""
+
+    monkeypatch.setattr("agent.tts.synthesize", _mute)
+    await _run_voice_until_done()
+    assert "tool done" in rig.log
+    assert rig.edges()[1:] == ["LISTENING>THINKING", "THINKING>LISTENING"]
+    assert rig.turns() == []
+    assert capsys.readouterr().out.count("[no reply]") == 1
+
+
+# --- barge-in at each point of a tool turn ------------------------------
+
+
+@pytest.mark.parametrize("point", ["play:Let me check.", "drained", "detect off"])
+async def test_voice_press_before_the_boundary_never_starts_the_tool(monkeypatch, capsys, point):
+    """Mid-speech, at the end of playback, and during the teardown that
+    follows it: the watcher sets the event before the boundary reads it."""
+    rig = _tool_turn_rig(monkeypatch)
+    rig.on[point] = lambda: rig.key(_PRESS, _RELEASE)
+    await _run_voice_until_done()
+    assert "tool on" not in rig.log
+    assert rig.edges()[-2:] == ["SPEAKING>BARGE_IN", "BARGE_IN>LISTENING"]
+    assert rig.turns() == []
+    assert capsys.readouterr().out.count("[barged in]") == 1
+
+
+async def test_voice_barge_in_by_voice_during_teardown(monkeypatch, capsys):
+    """The detector confirms just as it is torn down. She was talked
+    over, so the tool must not run. A voice barge-in never resumes."""
+    rig = _tool_turn_rig(monkeypatch)
+    rig.on["detect off"] = lambda: rig.barge_in_event.set()
+    await _run_voice_until_done()
+    assert "tool on" not in rig.log
+    assert rig.edges()[-2:] == ["SPEAKING>BARGE_IN", "BARGE_IN>LISTENING"]
+    assert rig.listens == 1
+    assert "[barged in]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["hold", "tap"])
+async def test_voice_press_queued_at_the_boundary(monkeypatch, capsys, held):
+    """The press is in the PTT queue when the boundary check runs, and the
+    live watcher has not picked it up. The boundary leaves the queue to
+    the watcher, so the press still cancels the turn before any audio and
+    its RELEASED, if any, still decides hold-to-talk."""
+    import agent.loop as _loop
+
+    rig = _tool_turn_rig(monkeypatch, *([_PLAIN_TURN] if held else []))
+    real_after = _loop._after_segment
+    seen = []
+
+    def _press_then_check(*args):
+        if not seen:
+            rig.key(_PRESS, *([] if held else [_RELEASE]))
+            seen.append(("watch off" in rig.log, rig.barge_in_event.is_set()))
+            result = real_after(*args)
+            seen.append((result, rig.ptt_queue.qsize()))
+            return result
+        return real_after(*args)
+
+    monkeypatch.setattr("agent.loop._after_segment", _press_then_check)
+    await _run_voice_until_done()
+
+    # Watcher alive, press unseen; the check went on and took nothing.
+    assert seen == [(False, False), (None, 1 if held else 2)]
+    assert rig.edges()[3:6] == _CANCELLED_IN_THINKING
+    assert "tool done" not in rig.log
+    assert "Two are due." not in rig.played()
+    assert capsys.readouterr().out.count("[barged in]") == 1
+    # Hold: turn 2 records with no new press. Tap: it does not.
+    assert rig.listens == (2 if held else 1)
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["hold", "tap"])
+async def test_voice_press_while_tool_runs_cancels_it(monkeypatch, capsys, held):
+    rig = _tool_turn_rig(monkeypatch, *([_PLAIN_TURN] if held else []))
+    rig.on["tool on"] = lambda: rig.key(_PRESS, *([] if held else [_RELEASE]))
+    await _run_voice_until_done()
+    assert "tool off" in rig.log
+    assert "tool done" not in rig.log
+    assert rig.edges()[3:6] == _CANCELLED_IN_THINKING
+    assert "Two are due." not in rig.played()
+    assert "[barged in]" in capsys.readouterr().out
+    assert rig.listens == (2 if held else 1)
+    assert rig.turns() == ([("user", "question 2"), ("assistant", "Fine.")] if held else [])
+
+
+async def test_voice_press_in_second_round_pre_roll_plays_nothing(monkeypatch, capsys):
+    """Tool done and round 2's audio ready, but not yet released."""
+    rig = _tool_turn_rig(monkeypatch)
+
+    async def _press_before_audio(text_chunks):
+        async for text in text_chunks:
+            if text == "Two are due.":
+                rig.key(_PRESS, _RELEASE)
+            yield text.encode()
+
+    monkeypatch.setattr("agent.tts.synthesize", _press_before_audio)
+    await _run_voice_until_done()
+    assert "tool done" in rig.log
+    assert rig.edges()[3:6] == _CANCELLED_IN_THINKING
+    assert rig.played() == ["Let me check."]
+    assert "[barged in]" in capsys.readouterr().out
+
+
+# --- Ctrl+C at each point of a tool turn --------------------------------
+
+
+@pytest.mark.parametrize("point", ["play:Let me check.", "tool on", "play:Two are due."])
+async def test_voice_ctrl_c_in_a_tool_turn(monkeypatch, capsys, point):
+    rig = _tool_turn_rig(monkeypatch)
+    rig.on[point] = lambda: rig.main.cancel()
+    await _run_voice_until_done()
+    out = capsys.readouterr().out
+    assert out.count("[stopped]") == 1
+    assert rig.log.count("tool on") == rig.log.count("tool off")
+    if point != "play:Two are due.":
+        assert "tool done" not in rig.log
+        assert "Two are due." not in rig.played()
+    assert rig.edges()[-1].endswith(">LISTENING")
+    assert rig.turns() == []
+
+
+async def test_voice_ctrl_c_swallowed_by_cleanup_stops_at_the_boundary(monkeypatch, capsys):
+    """Some cleanup eats the CancelledError. Only ``cancelling()`` still
+    shows it, and the tool must not run."""
+    rig = _tool_turn_rig(monkeypatch)
+    rig.on["mic closed"] = lambda: rig.main.cancel()
+    await _run_voice_until_done()
+    assert "[stopped]" in capsys.readouterr().out
+    assert "tool on" not in rig.log
+    assert rig.edges()[-1] == "SPEAKING>LISTENING"
+    assert rig.turns() == []
+
+
+async def test_voice_ctrl_c_during_phase5_drain_is_not_swallowed(monkeypatch, capsys):
+    """CodeRabbit on #141: a Ctrl+C that lands while the drain awaits the
+    detector used to vanish."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+    rig.on["detect off"] = lambda: rig.main.cancel()
+    await _run_voice_until_done()
+    assert "[stopped]" in capsys.readouterr().out
+    assert "mic closed" in rig.log, "the rest of the cleanup must still run"
+    assert rig.turns() == []
+
+
+async def test_voice_ctrl_c_after_an_empty_stream_is_not_swallowed(monkeypatch, capsys):
+    """The empty-stream path had the same swallow on its first await."""
+    rig = _VoiceRig(monkeypatch, [TurnEnd("end_turn")])
+    real_wait = asyncio.wait
+
+    async def _cancel_after_pre_roll(tasks, **kw):
+        names = {t.get_name() for t in tasks}
+        result = await real_wait(tasks, **kw)
+        if "voice-loop-barge-in-waiter-pre" in names:
+            asyncio.get_running_loop().call_soon(rig.main.cancel)
+        return result
+
+    monkeypatch.setattr("asyncio.wait", _cancel_after_pre_roll)
+    await _run_voice_until_done()
+    out = capsys.readouterr().out
+    assert "[stopped]" in out
+    assert "[no reply]" not in out
+
+
+@pytest.mark.parametrize(
+    "task_name", ["voice-loop-barge-in-waiter-pre", "voice-loop-press-watcher"]
+)
+async def test_voice_ctrl_c_while_reaping_is_not_swallowed(monkeypatch, capsys, task_name):
+    """A Ctrl+C that lands on the await of a task being reaped."""
+    import agent.loop as _loop
+
+    rig = _VoiceRig(monkeypatch, [TurnEnd("end_turn")])
+    real_cancel = _loop._cancel_child
+
+    def _ctrl_c_during_reap(task):
+        if task.get_name() == task_name:
+            asyncio.get_running_loop().call_soon(rig.main.cancel)
+        return real_cancel(task)
+
+    monkeypatch.setattr("agent.loop._cancel_child", _ctrl_c_during_reap)
+    await _run_voice_until_done()
+    out = capsys.readouterr().out
+    assert "[stopped]" in out
+    assert "[no reply]" not in out
+
+
+# --- wiring, errors, slow and misbehaving tools --------------------------
+
+
+@pytest.mark.parametrize("ending", ["clean", "press", "ctrl_c", "tts_error"])
+async def test_voice_closes_stream_turn_before_the_turn_ends(monkeypatch, capsys, ending):
+    """The Claude stream closes once on every exit, and an error from
+    closing it does not replace the turn's outcome."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+
+    async def _events():
+        yield TextDelta("Fine. ")
+        yield TextDelta("More.")
+        if ending != "clean":
+            await asyncio.Event().wait()
+
+    class _Stream:
+        def __init__(self, *_args):
+            self._gen = _events()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self._gen.__anext__()
+
+        async def aclose(self):
+            rig.note("stream closed")
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr("agent.loop.stream_turn", _Stream)
+    if ending == "press":
+        rig.on["THINKING>SPEAKING"] = lambda: rig.key(_PRESS, _RELEASE)
+    elif ending == "ctrl_c":
+        rig.on["THINKING>SPEAKING"] = lambda: rig.main.cancel()
+    elif ending == "tts_error":
+
+        async def _broken(text_chunks):
+            async for _ in text_chunks:
+                raise tts.TTSError("socket died")
+            yield b""
+
+        monkeypatch.setattr("agent.tts.synthesize", _broken)
+
+    await _run_voice_until_done()
+    assert rig.log.count("stream closed") == 1
+    assert rig.log.index("stream closed") < rig.log.index("turn end")
+    marker = {"press": "[barged in]", "ctrl_c": "[stopped]", "tts_error": "[tts]"}.get(ending, "")
+    out = capsys.readouterr().out
+    assert marker in out
+    assert "[err]" not in out
+
+
+async def test_voice_registry_reaches_build_messages_and_stream_turn(monkeypatch):
+    """Tool schemas count toward the context budget, and Claude is asked
+    with the registry ``run()`` built."""
+    registry = ToolRegistry([_StubTool()])
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+    seen = []
+
+    async def _build(_turn, buffer, base_system, *, tool_schemas=()):
+        seen.append(tool_schemas)
+        return (base_system, buffer.as_messages())
+
+    monkeypatch.setattr("agent.loop.build_messages", _build)
+    await _run_voice_until_done()
+    assert seen == [registry.spec_for_claude()]
+    assert seen[0], "the registry must be non-empty for this to prove anything"
+    assert rig.calls[0][2] is registry
+
+
+async def test_voice_press_during_build_messages_still_cancels(monkeypatch, capsys):
+    """The watcher is spawned before context assembly, as before #122."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+
+    async def _build(_turn, buffer, base_system, *, tool_schemas=()):
+        await asyncio.sleep(0)
+        assert "watch on" in rig.log
+        rig.key(_PRESS, _RELEASE)
+        await asyncio.sleep(0)
+        assert rig.barge_in_event.is_set()
+        return (base_system, buffer.as_messages())
+
+    monkeypatch.setattr("agent.loop.build_messages", _build)
+    await _run_voice_until_done()
+    assert "[barged in]" in capsys.readouterr().out
+    assert rig.played() == []
+
+
+async def test_voice_tool_outlasting_every_timeout_completes(monkeypatch, capsys):
+    """A tool runs inside the next segment's playback task, with the
+    output stream already open. With the real TTS and playback modules and
+    every timer cut to 0.3 s or less, a tool of over a second trips none.
+
+    The playback watchdog polls every 0.5 s, so it looks at least twice."""
+    from tests.test_audio import _FakeOutputStream
+    from tests.test_tts import _audio_frame, _FakeConnectCM, _FakeWebSocket, _final_frame
+
+    script: list = []
+    rig = _VoiceRig(monkeypatch, script, real_audio=True)
+    timers = {
+        "agent.tts.PROVIDER_INACTIVITY_TIMEOUT_S": 0.3,
+        "agent.tts.INACTIVITY_TIMEOUT_S": 0.3,
+        "agent.audio._CALLBACK_SILENCE_S": 0.3,
+        "agent.stt.PTT_RELEASE_GRACE_MS": 300,
+        "agent.stt.BARGEIN_CONFIRM_MS": 150,
+        "agent.stt.RECEIVE_TIMEOUT_S": 0.3,
+    }
+    for name, value in timers.items():
+        monkeypatch.setattr(name, value)
+
+    sockets_at_tool = []
+    sockets = []
+
+    def _connect(url, *, additional_headers, **_kw):
+        ws = _FakeWebSocket(post_end_of_input=[_audio_frame(b"\x01\x00" * 64), _final_frame()])
+        sockets.append(ws)
+        return _FakeConnectCM(ws, url, additional_headers)
+
+    monkeypatch.setattr("agent.tts.ws_connect", _connect)
+    monkeypatch.setattr("agent.audio.sd.RawOutputStream", _FakeOutputStream)
+
+    async def _slow_tool():
+        rig.note("tool on")
+        sockets_at_tool.append((len(sockets), sockets[0].closed))
+        await asyncio.sleep(1.2)
+        rig.note("tool done")
+
+    script.extend(_round(["Let me check."], _slow_tool, ["Two are due."]))
+    assert await _run_voice_until_done(timeout=20.0) == 2
+
+    assert "tool done" in rig.log
+    assert rig.turns()[-1] == ("assistant", "Let me check. Two are due.")
+    # Round 1's socket is closed and round 2's is not open yet.
+    assert sockets_at_tool == [(1, True)]
+    assert len(sockets) == 2
+    out = capsys.readouterr().out
+    for marker in ("[tts]", "[audio]", "[err]", "[stopped]", "[no reply]"):
+        assert marker not in out
+
+
+def _cancel_swallowing_registry(running: asyncio.Event) -> ToolRegistry:
+    """A tool whose cleanup turns a cancel into an ordinary exception."""
+    from tests.test_claude import _registry_with
+
+    async def _run(_inp):
+        running.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup failed") from None
+
+    return _registry_with("lookup", _run)
+
+
+def _script_tool_call(mock_client) -> None:
+    """Round 1 calls ``lookup``. Round 2 would answer."""
+    from anthropic.types import ToolUseBlock
+
+    from tests.test_claude import _script_rounds
+
+    call = ToolUseBlock(id="toolu_1", name="lookup", input={}, type="tool_use")
+    _script_rounds(
+        mock_client,
+        [(["Let me check."], "tool_use", [call]), (["Two are due."], "end_turn", [])],
+    )
+
+
+async def test_voice_press_beats_a_tool_that_swallows_the_cancel(
+    monkeypatch, capsys, mock_claude_client
+):
+    """Without the guard in ``stream_turn`` round 2 starts, blocks on the
+    playback gate, and the turn hangs."""
+    from agent import claude
+
+    running = asyncio.Event()
+    registry = _cancel_swallowing_registry(running)
+    _script_tool_call(mock_claude_client)
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+
+    async def _press_once_running():
+        await running.wait()
+        rig.key(_PRESS, _RELEASE)
+
+    presser = asyncio.create_task(_press_once_running())
+    await _run_voice_until_done()
+    await presser
+    assert mock_claude_client.messages.stream.call_count == 1
+    assert "[barged in]" in capsys.readouterr().out
+    assert rig.played() == ["Let me check."]
+
+
+async def test_text_ctrl_c_beats_a_tool_that_swallows_the_cancel(
+    monkeypatch, capsys, mock_claude_client
+):
+    from agent import claude
+    from agent.loop import text_loop
+
+    running = asyncio.Event()
+    registry = _cancel_swallowing_registry(running)
+    _script_tool_call(mock_claude_client)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    _make_input_script(monkeypatch, ["what's due?", EOFError()])
+
+    task = asyncio.create_task(text_loop(ConversationBuffer(), registry))
+    await running.wait()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=5.0)
+    assert done, "text_loop hung"
+    assert task.result() == 0
+    assert mock_claude_client.messages.stream.call_count == 1
+    out = capsys.readouterr().out
+    assert "[goodbye]" in out
+    assert "Two are due." not in out

@@ -13,6 +13,8 @@ replaces ``_get_client`` entirely; the autouse
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import warnings
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
@@ -1562,3 +1564,70 @@ async def test_stream_turn_aclosing_tears_down_when_consumer_awaits_own_work(
     # __aexit__ and closed stream_turn, which closed the inner
     # async with client.messages.stream(...) — so ctx.__aexit__ ran.
     assert ctx.__aexit__.called
+
+
+# --- #122: a cancel the tool swallowed ----------------------------------
+
+
+async def _run_tool_turn(mock_client, tool_run, *, timeout_s=5.0) -> list:
+    """Drive two scripted rounds around one ``echo`` call."""
+    call = ToolUseBlock(id="toolu_1", name="echo", input={}, type="tool_use")
+    _script_rounds(mock_client, [([], "tool_use", [call]), (["done"], "end_turn", [])])
+    spec = dataclasses.replace(_fake_spec("echo"), timeout_s=timeout_s)
+    registry = ToolRegistry([_FakeTool(spec, tool_run)], env={})
+    messages = [{"role": "user", "content": "q"}]
+    async with contextlib.aclosing(
+        agent.claude.stream_turn(messages, "sys", registry=registry)
+    ) as events:
+        return [event async for event in events]
+
+
+@pytest.mark.parametrize("ending", ["raises", "returns"])
+async def test_stream_turn_stops_when_the_tool_swallows_a_cancel(mock_claude_client, ending):
+    running = asyncio.Event()
+
+    async def _run(_inp):
+        running.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if ending == "raises":
+                raise RuntimeError("cleanup failed") from None
+        return ToolResult(content="too late")
+
+    task = asyncio.create_task(_run_tool_turn(mock_claude_client, _run))
+    await running.wait()
+    task.cancel()
+    await asyncio.wait({task}, timeout=5.0)
+    assert task.cancelled()
+    assert mock_claude_client.messages.stream.call_count == 1
+
+
+async def test_stream_turn_tool_deadline_is_not_a_cancel(mock_claude_client):
+    """``asyncio.timeout`` cancels the task too, then takes it back. A tool
+    that times out, even one that swallows that cancel, still gets its
+    answer round."""
+
+    async def _run(_inp):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup failed") from None
+
+    events = await _run_tool_turn(mock_claude_client, _run, timeout_s=0.01)
+    assert events[1:] == [ToolFinished("echo", True), TextDelta("done"), TurnEnd("end_turn")]
+
+
+async def test_stream_turn_ignores_a_cancel_from_before_the_tool(mock_claude_client):
+    """The guard compares against a baseline: an older cancel that someone
+    already handled without ``uncancel()`` must not end the turn."""
+
+    async def _with_old_cancel():
+        asyncio.current_task().cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        assert asyncio.current_task().cancelling() == 1
+        return await _run_tool_turn(mock_claude_client, _dispatch_ok)
+
+    events = await asyncio.create_task(_with_old_cancel())
+    assert events[-1] == TurnEnd("end_turn")
