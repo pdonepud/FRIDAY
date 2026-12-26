@@ -798,10 +798,25 @@ class _TurnSegments:
     ``stream_turn`` runs a tool only when asked for the event after
     ``ToolStarted``. A segment stops at that event, so the tool starts
     when the next segment is first read (ADR-0008 Decision 7).
+
+    A tool's request can't be taken back, so ``_interrupted`` is checked
+    right before each read that starts one. The check, the resumed
+    ``stream_turn`` and the start of ``dispatch`` are one uninterrupted
+    run of the task reading the segment: none of them suspends, so no
+    other task can act in between.
     """
 
-    def __init__(self, events: AsyncIterator[_TurnEvent]) -> None:
+    def __init__(
+        self,
+        events: AsyncIterator[_TurnEvent],
+        barge_in_event: asyncio.Event,
+        turn_task: asyncio.Task | None,
+        cancels_before: int,
+    ) -> None:
         self._events = events
+        self._barge_in_event = barge_in_event
+        self._turn_task = turn_task
+        self._cancels_before = cancels_before
         self._open: tuple[AsyncIterator[str], ...] = ()
         #: The current segment stopped in front of a tool, so another
         #: segment follows it.
@@ -811,13 +826,29 @@ class _TurnSegments:
 
     def next_segment(self) -> AsyncIterator[str]:
         """Return the next segment as sentence and clause chunks."""
+        text = self._segment_text(starts_tool=self.tool_pending)
         self.tool_pending = False
-        text = self._segment_text()
         sentences = _buffer_sentences(text)
         self._open = (sentences, text)
         return sentences
 
-    async def _segment_text(self) -> AsyncIterator[str]:
+    def _interrupted(self) -> bool:
+        """Whether a barge-in or a Ctrl+C has hit the turn.
+
+        Reads ``voice_loop``'s own task: this runs in the playback task,
+        which is only cancelled a few loop steps later.
+        """
+        task = self._turn_task
+        return self._barge_in_event.is_set() or (
+            task is not None and task.cancelling() > self._cancels_before
+        )
+
+    async def _segment_text(self, starts_tool: bool) -> AsyncIterator[str]:
+        # Stopping short ends the segment without audio. The pre-roll
+        # wait in ``_speak_segment`` then ends the turn as usual.
+        if starts_tool and self._interrupted():
+            self.tool_pending = True
+            return
         has_text = False
         async for event in self._events:
             if isinstance(event, TextDelta):
@@ -825,7 +856,7 @@ class _TurnSegments:
                 yield event.text
             elif isinstance(event, ToolStarted):
                 _log.debug("tool started: %s", event.name)
-                if has_text:
+                if has_text or self._interrupted():
                     self.tool_pending = True
                     return
             elif isinstance(event, ToolFinished):
@@ -883,7 +914,9 @@ async def _speak_turn(
     """
     current = asyncio.current_task()
     cancels_before = current.cancelling() if current is not None else 0
-    async with contextlib.aclosing(_TurnSegments(events)) as segments:
+    async with contextlib.aclosing(
+        _TurnSegments(events, machine.barge_in_event, current, cancels_before)
+    ) as segments:
         outcome: _SegmentOutcome | None = None
         try:
             while outcome is None:
@@ -931,7 +964,8 @@ def _after_segment(
     The press watcher is the only reader of the PTT queue until the
     turn ends, so this reads its result, ``barge_in_event``, and never
     the queue. A press the watcher has yet to pick up sets the event one
-    loop step later and cancels the next segment before any audio.
+    loop step later, and ``_TurnSegments`` checks again before it starts
+    the tool.
     """
     segments.audible = segments.audible or not outcome.no_reply
     if outcome.barged_in:

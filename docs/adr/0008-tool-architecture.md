@@ -263,7 +263,7 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 
 **Notes from the loop wiring (#122, 2026-12-25):**
 
-- **Round boundary.** A tool starts only after the text before it has finished playing. `voice_loop` then closes that round's detector and mic and, without suspending, checks for a Ctrl+C that some cleanup swallowed and for a barge-in. Only then does SPEAKING → THINKING fire. A round with no text stays in THINKING.
+- **Round boundary.** A tool starts only after the text before it has finished playing. `voice_loop` then closes that round's detector and mic and, without suspending, checks for a Ctrl+C that some cleanup swallowed and for a barge-in. Only then does SPEAKING → THINKING fire. The same two checks run once more immediately before `stream_turn` is resumed, because a tool's request can't be taken back. A round with no text stays in THINKING.
 - **Queue ownership.** One press watcher lives for the whole turn and is the only reader of the push-to-talk queue until the turn ends. The boundary reads the watcher's signal, never the queue.
 - **Cancel during tools.** The tool runs inside the next round's playback task, before any audio. The THINKING-origin cancel from #113 therefore covers it: a press or Ctrl+C cancels the tool, closes `stream_turn`, plays nothing further and drops the user turn, even if an acknowledgement was already spoken.
 - **Tools that swallow a cancel.** `stream_turn` re-raises `CancelledError` when a cancel landed during `dispatch`, even if the tool turned it into a result or an ordinary error. Otherwise the next round would start for a turn nobody is waiting for. A dispatch timeout is not a cancel.

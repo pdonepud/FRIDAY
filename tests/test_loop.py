@@ -6519,11 +6519,92 @@ async def test_voice_press_queued_at_the_boundary(monkeypatch, capsys, held):
     # Watcher alive, press unseen; the check went on and took nothing.
     assert seen == [(False, False), (None, 1 if held else 2)]
     assert rig.edges()[3:6] == _CANCELLED_IN_THINKING
-    assert "tool done" not in rig.log
+    assert "tool on" not in rig.log
     assert "Two are due." not in rig.played()
     assert capsys.readouterr().out.count("[barged in]") == 1
     # Hold: turn 2 records with no new press. Tap: it does not.
     assert rig.listens == (2 if held else 1)
+
+
+@pytest.mark.parametrize("how", ["press", "ctrl_c"])
+async def test_voice_interrupt_after_the_boundary_never_dispatches(
+    monkeypatch, capsys, mock_claude_client, how
+):
+    """CodeRabbit on #144: the boundary check passes, then the interrupt
+    lands before the next segment resumes ``stream_turn``. The tool's
+    request can't be undone, so ``dispatch`` must never be called."""
+    import agent.loop as _loop
+    from agent import claude
+    from tests.test_claude import _dispatch_ok, _registry_with
+
+    held = how == "press"
+    # Claude is scripted for two calls. With no dispatch, the second one
+    # answers turn 2, which exists only if the held key resumes.
+    rig = _VoiceRig(monkeypatch, *[_PLAIN_TURN] * (2 if held else 1))
+    _script_tool_call(mock_claude_client)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    registry = _registry_with("lookup", _dispatch_ok)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+    dispatched = []
+    real_dispatch = registry.dispatch
+
+    async def _count(name, inp):
+        dispatched.append(name)
+        return await real_dispatch(name, inp)
+
+    monkeypatch.setattr(registry, "dispatch", _count)
+
+    real_after = _loop._after_segment
+    boundary = []
+
+    def _interrupt_once_passed(*args):
+        result = real_after(*args)
+        if not boundary:
+            boundary.append(result)
+            if held:
+                # What the watcher does with a PRESSED.
+                args[5][0] = "force"
+                rig.barge_in_event.set()
+            else:
+                rig.main.cancel()
+        return result
+
+    monkeypatch.setattr("agent.loop._after_segment", _interrupt_once_passed)
+    await _run_voice_until_done()
+
+    assert boundary == [None], "the interrupt must land after the check passed"
+    assert dispatched == []
+    out = capsys.readouterr().out
+    assert out.count("[barged in]" if held else "[stopped]") == 1
+    if held:
+        assert rig.edges()[3:6] == _CANCELLED_IN_THINKING
+        assert rig.listens == 2
+        assert rig.turns() == [("user", "question 2"), ("assistant", "Two are due.")]
+    else:
+        assert rig.listens == 1
+        assert rig.played() == ["Let me check."]
+        assert rig.turns() == []
+
+
+@pytest.mark.parametrize("how", ["barge_in", "ctrl_c"])
+async def test_voice_interrupt_in_a_silent_round_never_dispatches(monkeypatch, capsys, how):
+    """The same gap without a boundary: Claude calls a tool straight away
+    and the interrupt lands just before ``ToolStarted`` is read."""
+    script: list = []
+    rig = _VoiceRig(monkeypatch, script)
+
+    async def _interrupt():
+        if how == "ctrl_c":
+            rig.main.cancel()
+        else:
+            rig.barge_in_event.set()
+
+    script.extend([_interrupt, *_round([], rig.tool, ["Two are due."])])
+    await _run_voice_until_done()
+    assert "tool on" not in rig.log
+    assert rig.played() == []
+    assert rig.turns() == []
+    assert ("[stopped]" if how == "ctrl_c" else "[barged in]") in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("held", [True, False], ids=["hold", "tap"])
