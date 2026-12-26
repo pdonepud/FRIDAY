@@ -72,18 +72,44 @@ def test_ending_a_hold_leaves_a_newer_one_in_place(seen):
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations(range(3))), ids=str)
-def test_overlapping_holds_restore_the_handler_in_any_exit_order(seen, order):
-    """0 is the oldest hold. Three, because with two a hold that remembers
-    its neighbour's handler can still get it right by luck."""
+def test_overlapping_holds_in_any_exit_order(seen, order):
+    """After each exit the newest hold still running is installed, and
+    after the last one the original handler. 0 is the oldest hold."""
     calls, handler = seen
     holds = [hold_sigint() for _ in range(3)]
-    for hold in holds:
+    running = {}
+    for i, hold in enumerate(holds):
         hold.__enter__()
-    _press()
-    assert calls == []
+        running[i] = signal.getsignal(signal.SIGINT)
     for i in order:
+        _press()
+        assert calls == []
         holds[i].__exit__(None, None, None)
-    assert signal.getsignal(signal.SIGINT) is handler
+        del running[i]
+        expected = running[max(running)] if running else handler
+        assert signal.getsignal(signal.SIGINT) is expected
+
+
+def test_a_handler_installed_between_two_holds_is_put_back(seen):
+    """The older hold is not directly beneath the newer one."""
+
+    def _other(_signum, _frame):
+        pass
+
+    with hold_sigint():
+        signal.signal(signal.SIGINT, _other)
+        with hold_sigint():
+            pass
+        assert signal.getsignal(signal.SIGINT) is _other
+
+
+def test_a_handler_installed_during_a_hold_is_left_alone(seen):
+    def _other(_signum, _frame):
+        pass
+
+    with hold_sigint():
+        signal.signal(signal.SIGINT, _other)
+    assert signal.getsignal(signal.SIGINT) is _other
 
 
 def test_press_after_a_newer_holds_ceiling_skips_the_older_hold(seen):

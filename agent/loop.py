@@ -324,6 +324,38 @@ def _parent_cancel_landed(before: int) -> bool:
     return after > before
 
 
+def _uncancel(times: int) -> None:
+    """Take back ``times`` cancel requests from the current task."""
+    task = asyncio.current_task()
+    for _ in range(times):
+        if task is not None:
+            task.uncancel()
+
+
+async def _forget_absorbed_cancels(baseline: int) -> None:
+    """Lower ``cancelling()`` to ``baseline``, unless a cancel is pending.
+
+    Cleanup can absorb a cancel and leave it counted (#134). In a later
+    turn, ``uncancel()`` would then not reach zero, and a stop would look
+    like a cancel from outside.
+
+    The count alone cannot tell an absorbed cancel from one that is still
+    to come, but the event loop can: it always delivers a pending cancel
+    at the next suspension. So this suspends once. If that raises, the
+    cancel is real and propagates. If not, every cancel counted before it
+    was already absorbed. Only those are taken back: one that arrives
+    after the suspension stays counted and pending.
+
+    The suspension must come first. ``uncancel()`` leaves a pending cancel
+    armed on Python 3.11 and 3.12, but discards it on 3.13.
+    """
+    task = asyncio.current_task()
+    absorbed = task.cancelling() - baseline if task is not None else 0
+    if absorbed > 0:
+        await asyncio.sleep(0)
+        _uncancel(absorbed)
+
+
 def _shutting_down(pump_task: asyncio.Task[None]) -> bool:
     """Whether the whole session is ending, not just the current turn.
 
@@ -1626,9 +1658,17 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     # this to True; every other exit path (clean, flux barge-in,
     # SIGINT-stopped, recoverable error) leaves it False.
     resume_capture: bool = False
+    current = asyncio.current_task()
+    session_cancels = current.cancelling() if current is not None else 0
 
     try:
         while True:
+            try:
+                await _forget_absorbed_cancels(session_cancels)
+            except asyncio.CancelledError:
+                # Ctrl+C between two turns: the same exit as at idle.
+                print(_GOODBYE)
+                return 0
             # #108 C2: per-turn finally resets this; declared here so
             # the finally always sees a bound name even if the inner
             # try exits before the SPEAKING-barged_in branch runs.
@@ -1716,7 +1756,6 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
 
             try:
                 # --- Phase 2: transcribe ---------------------------
-                current = asyncio.current_task()
                 cancels_before = current.cancelling() if current is not None else 0
                 stt_error: stt.STTError | None = None
                 try:
@@ -1952,10 +1991,18 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # ``ptt.events()`` generator directly), cancellation
                 # here does NOT close the generator, so the next turn's
                 # Phase 1 still sees live PTT events.
-                if not watcher_task.done():
-                    watcher_task.cancel()
+                #
+                # A Ctrl+C that lands on this await is absorbed (#134).
+                # Raising it from here would end the session, so take its
+                # count back instead, after a checkpoint (see
+                # ``_parent_cancel_landed``) in case it is still pending.
+                _before = _cancel_child(watcher_task)
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher_task
+                if _parent_cancel_landed(_before):
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.sleep(0)
+                    _uncancel(asyncio.current_task().cancelling() - _before)
                 # #113 (post-review finding 1b): ``_speak_turn`` reaps
                 # ``press_watcher_task``, but never runs when
                 # ``build_messages`` raises, so the watcher would stay

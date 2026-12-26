@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from agent.sigint import hold_sigint
 from tests.network_guard import DEAD_URL
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -383,6 +384,34 @@ def test_exit_code_stands_when_a_press_outlasts_the_hold(monkeypatch, default_si
     assert agent_main.main() == 2
     gc.collect()  # as in the test below
     assert log == []
+
+
+def test_a_hold_ending_during_the_teardown_leaves_it_protected(monkeypatch, default_sigint):
+    """On a second Ctrl+C, ``run()``'s hold starts and ends inside
+    ``main()``'s. Cleanup after it must still be held."""
+    import agent.__main__ as agent_main
+
+    log: list[str] = []
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        try:
+            loop.call_soon(signal.default_int_handler, signal.SIGINT, None)
+            await asyncio.Event().wait()
+        finally:
+            with hold_sigint():  # as run() does for registry.aclose()
+                await asyncio.sleep(0)
+            loop.call_soon(signal.raise_signal, signal.SIGINT)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("cleaned up")
+
+    monkeypatch.setattr(agent_main, "run", _run)
+
+    assert agent_main.main() == 130
+    gc.collect()
+    assert log == ["cleaned up"]
+    assert signal.getsignal(signal.SIGINT) is default_sigint
 
 
 def test_main_puts_the_handler_back_when_closing_fails(monkeypatch, default_sigint):

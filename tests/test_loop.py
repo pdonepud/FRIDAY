@@ -5595,11 +5595,11 @@ async def test_voice_mode_parent_cancel_in_per_turn_finally_propagates(monkeypat
 
     # Counted at setup: the build_messages error path takes the
     # L978 try to the L1511 except (no inner-finally entry), then
-    # the per-turn finally's press_watcher reap is the ONLY call
-    # site for ``_parent_cancel_landed`` on this turn.
+    # the per-turn finally calls ``_parent_cancel_landed`` twice: for
+    # the release watcher's reap, then for the press watcher's.
     def _simulated(before):
         landed_calls["n"] += 1
-        return True
+        return landed_calls["n"] == 2
 
     monkeypatch.setattr("agent.loop._parent_cancel_landed", _simulated)
 
@@ -5637,7 +5637,7 @@ async def test_voice_mode_parent_cancel_in_per_turn_finally_propagates(monkeypat
     with pytest.raises(asyncio.CancelledError):
         task.result()
     # Exercised the per-turn finally reap's helper.
-    assert landed_calls["n"] >= 1, (
+    assert landed_calls["n"] == 2, (
         f"per-turn finally must call _parent_cancel_landed; saw {landed_calls['n']}"
     )
 
@@ -7258,8 +7258,8 @@ async def test_ctrl_c_pending_when_transcribe_returns_only_stops_the_turn(monkey
     assert rig.turns() == [("user", "question 2"), ("assistant", "Fine.")]
 
 
-def _cancel_pending_at(monkeypatch, site):
-    """Cancel the running task just before ``site`` first calls
+def _cancel_pending_at(monkeypatch, site, call=1):
+    """Cancel the running task just before ``site`` makes its n-th call to
     ``_parent_cancel_landed``, as a SIGINT between two bytecodes does."""
     import agent.loop as _loop
 
@@ -7267,9 +7267,10 @@ def _cancel_pending_at(monkeypatch, site):
     hits: list[str] = []
 
     def _landed(before):
-        if not hits and sys._getframe(1).f_code.co_name == site:
+        if sys._getframe(1).f_code.co_name == site:
             hits.append(site)
-            asyncio.current_task().cancel()
+            if len(hits) == call:
+                asyncio.current_task().cancel()
         return real_landed(before)
 
     monkeypatch.setattr("agent.loop._parent_cancel_landed", _landed)
@@ -7296,7 +7297,7 @@ async def test_ctrl_c_pending_at_a_manual_raise_only_stops_the_turn(
     rig.on["turn end"] = lambda: rig.key(_PRESS, _RELEASE)
 
     assert await _run_voice_until_done() == 2  # the PTT script ran out
-    assert hits == [site]
+    assert site in hits
     out = capsys.readouterr().out
     assert out.count("[stopped]") == 1
     assert "[barged in]" not in out
@@ -7314,7 +7315,8 @@ async def test_ctrl_c_pending_at_the_per_turn_raise_does_not_cut_the_teardown_sh
     from agent.claude import NetworkError
 
     _VoiceRig(monkeypatch, _PLAIN_TURN)
-    hits = _cancel_pending_at(monkeypatch, "voice_loop")
+    # Call 1 is the release watcher's reap, call 2 the press watcher's.
+    hits = _cancel_pending_at(monkeypatch, "voice_loop", call=2)
 
     async def _fail(*_args, **_kwargs):
         raise NetworkError("down")  # leaves the press watcher to voice_loop
@@ -7331,8 +7333,145 @@ async def test_ctrl_c_pending_at_the_per_turn_raise_does_not_cut_the_teardown_sh
     task = asyncio.create_task(_loop.run())
     await asyncio.wait({task}, timeout=5.0)
     assert task.cancelled()
-    assert hits == ["voice_loop"]
+    assert len(hits) == 2
     assert drained == ["drained"]
+
+
+def _absorb_in_watcher_reap(monkeypatch, rig):
+    """Ctrl+C lands while turn 1's cleanup awaits the release watcher."""
+    import agent.loop as _loop
+
+    real_release = _loop._watch_release
+    absorbed: list[str] = []
+
+    async def _watch_release(queue, released):
+        await real_release(queue, released)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if not absorbed:
+                absorbed.append("reap")
+                rig.main.cancel()
+            raise
+
+    monkeypatch.setattr("agent.loop._watch_release", _watch_release)
+    return absorbed
+
+
+def _absorb_in_tts_close(monkeypatch, rig):
+    """Ctrl+C lands in turn 1's TTS close, which swallows it (#134)."""
+    real_synthesize = tts.synthesize
+    absorbed: list[str] = []
+
+    class _Synth:
+        def __init__(self, text_chunks):
+            self._chunks = real_synthesize(text_chunks)
+
+        def __aiter__(self):
+            return self._chunks
+
+        async def aclose(self):
+            if not absorbed:
+                absorbed.append("tts")
+                rig.main.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+
+    monkeypatch.setattr("agent.tts.synthesize", _Synth)
+    return absorbed
+
+
+@pytest.mark.parametrize("absorb", [_absorb_in_watcher_reap, _absorb_in_tts_close])
+async def test_an_absorbed_ctrl_c_does_not_carry_into_the_next_turn(monkeypatch, capsys, absorb):
+    """Turn 1 absorbs one, a cancel stops turn 2, and turn 3 works."""
+    import agent.loop as _loop
+
+    rig = _VoiceRig(monkeypatch, *[_PLAIN_TURN] * 3)
+    absorbed = absorb(monkeypatch, rig)
+    at_drain: list[int] = []
+    real_drain = _loop._drain_ptt_queue
+
+    def _drain(queue, held):
+        at_drain.append(asyncio.current_task().cancelling())
+        return real_drain(queue, held)
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _drain)
+
+    def _after_turn_1():
+        rig.on["play:Fine."] = lambda: rig.main.cancel()
+        rig.on["turn end"] = lambda: rig.key(_PRESS, _RELEASE)
+        rig.key(_PRESS, _RELEASE)
+
+    rig.on["turn end"] = _after_turn_1
+
+    assert await _run_voice_until_done() == 2  # the PTT script ran out
+    assert len(absorbed) == 1
+    out = capsys.readouterr().out
+    assert out.count("[stopped]") == 1
+    assert "[goodbye]" not in out
+    assert [text for role, text in rig.turns() if role == "user"] == ["question 1", "question 3"]
+    # The reap takes its own count back; the rest waits for the next turn.
+    assert at_drain == [0 if absorb is _absorb_in_watcher_reap else 1, 0, 0]
+
+
+async def test_ctrl_c_pending_at_the_watcher_reap_does_not_end_the_session(monkeypatch, capsys):
+    """Same press, but not delivered yet: it must not fire at idle."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN, _PLAIN_TURN)
+    _cancel_pending_at(monkeypatch, "voice_loop")
+    rig.on["turn end"] = lambda: rig.key(_PRESS, _RELEASE)
+
+    assert await _run_voice_until_done() == 2  # the PTT script ran out
+    assert "[goodbye]" not in capsys.readouterr().out
+    assert len(rig.turns()) == 4
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["clean", "after-an-absorbed-one"])
+@pytest.mark.parametrize("when", ["pending", "waiting"])
+async def test_ctrl_c_at_idle_says_goodbye(monkeypatch, capsys, stale, when):
+    """``pending``: it lands just before the loop is back at idle.
+    ``waiting``: it lands during the wait for a press."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN, _PLAIN_TURN)
+    absorbed = _absorb_in_tts_close(monkeypatch, rig) if stale else []
+
+    async def _press_later():
+        for _ in range(5):
+            await asyncio.sleep(0)
+        rig.main.cancel()
+
+    later: list[asyncio.Task] = []
+    if when == "pending":
+        rig.on["turn end"] = lambda: rig.main.cancel()
+    else:
+        rig.on["turn end"] = lambda: later.append(asyncio.create_task(_press_later()))
+
+    assert await _run_voice_until_done() == 0
+    assert len(absorbed) == stale
+    out = capsys.readouterr().out
+    assert out.count("[goodbye]") == 1
+    assert "[stopped]" not in out
+    assert rig.turns() == [("user", "question 1"), ("assistant", "Fine.")]
+
+
+async def test_forget_absorbed_cancels_tells_absorbed_from_pending():
+    from agent.loop import _forget_absorbed_cancels
+
+    async def _absorbed_then_pending():
+        task = asyncio.current_task()
+        for _ in range(2):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+        await _forget_absorbed_cancels(1)
+        counts = [task.cancelling()]
+        task.cancel()
+        try:
+            await _forget_absorbed_cancels(1)
+        except asyncio.CancelledError:
+            counts.append(task.cancelling())
+        return counts
+
+    # The pending one is raised, and not taken back.
+    assert await asyncio.create_task(_absorbed_then_pending()) == [1, 2]
 
 
 async def test_an_outside_cancel_while_recording_is_not_swallowed(monkeypatch, capsys):
