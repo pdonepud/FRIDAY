@@ -6607,6 +6607,42 @@ async def test_voice_interrupt_in_a_silent_round_never_dispatches(monkeypatch, c
     assert ("[stopped]" if how == "ctrl_c" else "[barged in]") in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("how", ["press", "ctrl_c"])
+async def test_voice_interrupt_as_the_tool_returns_sends_no_second_request(
+    monkeypatch, capsys, mock_claude_client, how
+):
+    """CodeRabbit on #144, second review: the interrupt lands in the
+    tool's last step, before the supervising task can cancel anything.
+    The request carrying the tool's result must not go out."""
+    from agent import claude
+    from tests.test_claude import _registry_with
+
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+    returned = []
+
+    async def _run(_inp):
+        if how == "press":
+            rig.key(_PRESS, _RELEASE)
+            await asyncio.sleep(0)  # the watcher reads the press
+            assert rig.barge_in_event.is_set()
+        else:
+            rig.main.cancel()
+        returned.append(True)
+        return ToolResult(content="ok")
+
+    _script_tool_call(mock_claude_client)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    registry = _registry_with("lookup", _run)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+    await _run_voice_until_done()
+
+    assert returned == [True], "the tool must finish, not be cancelled"
+    assert mock_claude_client.messages.stream.call_count == 1
+    assert ("[barged in]" if how == "press" else "[stopped]") in capsys.readouterr().out
+    assert rig.played() == ["Let me check."]
+    assert rig.turns() == []
+
+
 @pytest.mark.parametrize("held", [True, False], ids=["hold", "tap"])
 async def test_voice_press_while_tool_runs_cancels_it(monkeypatch, capsys, held):
     rig = _tool_turn_rig(monkeypatch, *([_PLAIN_TURN] if held else []))
@@ -6808,6 +6844,7 @@ async def test_voice_press_during_build_messages_still_cancels(monkeypatch, caps
     await _run_voice_until_done()
     assert "[barged in]" in capsys.readouterr().out
     assert rig.played() == []
+    assert rig.calls == [], "Claude must not be asked for a turn already cancelled"
 
 
 async def test_voice_tool_outlasting_every_timeout_completes(monkeypatch, capsys):
