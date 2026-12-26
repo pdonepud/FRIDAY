@@ -21,7 +21,8 @@ from tests.network_guard import DEAD_URL
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # The child plays a plan: per turn, where Ctrl+C lands ("recording",
-# "reply" or None for a turn that completes), then one press at idle if
+# "transcribed", just before the transcript is returned, "reply", or
+# None for a turn that completes), then one press at idle if
 # the session is still running. No sleeps: each step waits on the
 # per-turn PTT drain, the last thing a turn does before the idle wait.
 _CHILD = textwrap.dedent(
@@ -111,9 +112,13 @@ _CHILD = textwrap.dedent(
 
     turn = 0
 
-    async def _transcribe(_chunks, _release):
+    async def _transcribe(_chunks, release):
         global turn
         turn += 1
+        if plan["turns"][turn - 1] == "transcribed":
+            await release.wait()
+            await _a_few_steps()
+            _press()  # we are running, so the cancel is left pending
         if plan["turns"][turn - 1] == "recording":
             _sigint()
             await _never()
@@ -177,6 +182,11 @@ _SCENARIOS = {
     # The first press stops a recording and the next turn works.
     "recording-then-a-full-turn": (
         {"turns": ["recording", None]},
+        [*_STOP, *_EXIT, *_CLOSED],
+        [2],
+    ),
+    "transcribed-then-a-full-turn": (
+        {"turns": ["transcribed", None]},
         [*_STOP, *_EXIT, *_CLOSED],
         [2],
     ),

@@ -308,6 +308,16 @@ def _parent_cancel_landed(before: int) -> bool:
     pair means a cancel was aimed at the parent while it awaited
     the child, so the caller ORs ``True`` into ``parent_cancelled``
     and re-raises ``CancelledError`` once at the end of the finally.
+
+    Before raising by hand, ``await asyncio.sleep(0)`` (#143). A growth
+    does not say whether the cancel was delivered. If a child absorbed
+    it, only a manual raise can stop the turn. But the runner's SIGINT
+    handler can also cancel this task while it is running, and then the
+    cancel is pending until the next suspension. ``uncancel()`` lowers
+    the count without clearing it on Python 3.11 and 3.12, so after a
+    manual raise it would fire again at the idle wait, and one Ctrl+C
+    would stop the turn and also end the session. The sleep is a
+    checkpoint where a pending cancel is delivered as the real one.
     """
     current = asyncio.current_task()
     after = current.cancelling() if current is not None else 0
@@ -950,17 +960,24 @@ async def _speak_turn(
             _TurnSegments(events, machine.barge_in_event, current, cancels_before)
         ) as segments:
             while outcome is None:
-                outcome = _after_segment(
-                    await _speak_segment(
-                        segments, collect, machine, transcript_store, barge_in_source
-                    ),
-                    segments,
-                    collect,
-                    machine,
-                    transcript_store,
-                    barge_in_source,
-                    cancels_before,
+                spoken = await _speak_segment(
+                    segments, collect, machine, transcript_store, barge_in_source
                 )
+                try:
+                    outcome = _after_segment(
+                        spoken,
+                        segments,
+                        collect,
+                        machine,
+                        transcript_store,
+                        barge_in_source,
+                        cancels_before,
+                    )
+                except asyncio.CancelledError:
+                    # Raised by hand in there: it is synchronous, so the
+                    # checkpoint (see _parent_cancel_landed) is here.
+                    await asyncio.sleep(0)
+                    raise
     finally:
         # Inline await, and the parent-cancel check, for the
         # reasons given in ``_cancel_child``.
@@ -971,6 +988,7 @@ async def _speak_turn(
             except asyncio.CancelledError:
                 pass
         if _parent_cancel_landed(_before):
+            await asyncio.sleep(0)  # checkpoint, see _parent_cancel_landed
             raise asyncio.CancelledError
     return outcome
 
@@ -1459,6 +1477,7 @@ async def _speak_segment(
         # ``[stopped]`` + recovery as it would for a
         # SIGINT arriving earlier in Phase 5.
         if parent_cancelled:
+            await asyncio.sleep(0)  # checkpoint, see _parent_cancel_landed
             raise asyncio.CancelledError
     return _SegmentOutcome(
         barged_in=barged_in,
@@ -1699,25 +1718,35 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # --- Phase 2: transcribe ---------------------------
                 current = asyncio.current_task()
                 cancels_before = current.cancelling() if current is not None else 0
+                stt_error: stt.STTError | None = None
                 try:
                     transcript = await stt.transcribe(audio.capture(), ptt_release)
-                except (stt.STTAuthError, stt.STTForceEndTurnUnsupported) as e:
-                    print(f"\n[auth] {e}")
-                    return 2
-                except stt.STTTimeout:
-                    print("\n[stt timeout]")
-                    continue
-                except (stt.STTFatal, stt.STTError) as e:
-                    print(f"\n[stt] {e}")
-                    continue
+                except stt.STTError as e:
+                    stt_error = e
 
                 # A Ctrl+C that lands while ``transcribe`` reaps its own
-                # tasks is absorbed there, and it returns as if nothing
-                # happened. Take the stop path below, before the turn is
-                # stored or the memory writer runs. No ``await`` may come
-                # between ``transcribe`` and this check.
+                # tasks is absorbed there, and it returns or fails as if
+                # nothing happened. Take the stop path below, before an
+                # error is reported, the turn is stored or the memory
+                # writer runs.
+                #
+                # No ``await`` between ``transcribe`` and this check: an
+                # ordinary turn must not give other tasks a step here.
+                # The checkpoint (see ``_parent_cancel_landed``) only runs
+                # once the turn is known to be stopping.
                 if current is not None and current.cancelling() > cancels_before:
+                    await asyncio.sleep(0)
                     raise asyncio.CancelledError
+
+                if isinstance(stt_error, (stt.STTAuthError, stt.STTForceEndTurnUnsupported)):
+                    print(f"\n[auth] {stt_error}")
+                    return 2
+                if isinstance(stt_error, stt.STTTimeout):
+                    print("\n[stt timeout]")
+                    continue
+                if stt_error is not None:
+                    print(f"\n[stt] {stt_error}")
+                    continue
 
                 # --- Phase 3: empty-transcript short-circuit -------
                 if transcript == "":
@@ -1976,6 +2005,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # iterator still close cleanly, then surfaces to the
                 # caller like any other cancel.
                 if _per_turn_parent_cancelled:
+                    await asyncio.sleep(0)  # checkpoint, see _parent_cancel_landed
                     raise asyncio.CancelledError()
     except asyncio.CancelledError:
         # #143: a shutdown that landed mid-turn. Idle has its own
