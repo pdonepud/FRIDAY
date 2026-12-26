@@ -360,13 +360,21 @@ def _shutting_down(pump_task: asyncio.Task[None]) -> bool:
     """Whether the whole session is ending, not just the current turn.
 
     ``voice_loop``'s own task cannot tell: a first Ctrl+C and a shutdown
-    both cancel it once. The PTT pump can. It lives as long as the
+    both reach it as a cancel. The PTT pump can. It lives as long as the
     session, and nothing cancels it for the sake of a turn.
 
-    Relies on ``asyncio.run`` / ``asyncio.Runner`` cancelling all tasks
-    before any of them resumes, so the pump is already marked when
-    ``voice_loop`` sees its own cancel. The subprocess tests in
-    ``tests/test_main.py`` guard this on Python 3.11 and 3.12.
+    Relies on how ``asyncio.Runner`` handles Ctrl+C:
+
+    - The first press cancels only the main task. The pump's
+      ``cancelling()`` stays 0, so this is False and the turn and idle
+      handlers treat the press as their own.
+    - A second press raises ``KeyboardInterrupt`` out of the event loop.
+      ``Runner.close()`` then cancels every task still running, the pump
+      included, and only then runs the loop again. So this is True by
+      the time ``voice_loop`` sees that cancel.
+
+    The subprocess tests in ``tests/test_main.py`` guard this on Python
+    3.11 and 3.12.
 
     A pump that died on its own was never cancelled, so a real PTT
     failure is not mistaken for a shutdown.
