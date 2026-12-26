@@ -49,9 +49,10 @@ On clean exit:
    :data:`_CLASSIFIER_DRAIN_TIMEOUT_S` budget. On timeout the
    stragglers are explicitly cancelled to avoid "Task was destroyed
    but it is pending!" asyncio warnings.
-2. Control returns from the loop coroutine; ``asyncio.run()`` tears
-   down.
-3. The ``atexit`` callback registered by #75's
+2. :func:`run` closes the tool registry. Ctrl+C is held until that is
+   done (:func:`agent.sigint.hold_sigint`).
+3. Control returns to ``agent.__main__``, whose runner tears down.
+4. The ``atexit`` callback registered by #75's
    :func:`agent.session.register_shutdown_save` fires and writes
    ``session.json``.
 
@@ -60,6 +61,12 @@ writes target ``memory.db`` (a different store), so there is no race
 between the two by design — the drain is best-effort for the
 classifier's independent write path, not a correctness requirement
 for session persistence.
+
+## Ctrl+C in voice mode (#143)
+
+The first press during a turn stops the turn. A press at idle, or a
+second press anywhere, ends the session with one ``[goodbye]``.
+:func:`_shutting_down` tells the two apart.
 """
 
 from __future__ import annotations
@@ -106,6 +113,7 @@ from agent.session import (
     load_session,
     register_shutdown_save,
 )
+from agent.sigint import EXIT_INTERRUPTED, hold_sigint
 from agent.system_prompt import SYSTEM_PROMPT
 from agent.tools import ToolRegistry
 from agent.turn_state import TurnState, TurnStateMachine
@@ -304,6 +312,24 @@ def _parent_cancel_landed(before: int) -> bool:
     current = asyncio.current_task()
     after = current.cancelling() if current is not None else 0
     return after > before
+
+
+def _shutting_down(pump_task: asyncio.Task[None]) -> bool:
+    """Whether the whole session is ending, not just the current turn.
+
+    ``voice_loop``'s own task cannot tell: a first Ctrl+C and a shutdown
+    both cancel it once. The PTT pump can. It lives as long as the
+    session, and nothing cancels it for the sake of a turn.
+
+    Relies on ``asyncio.run`` / ``asyncio.Runner`` cancelling all tasks
+    before any of them resumes, so the pump is already marked when
+    ``voice_loop`` sees its own cancel. The subprocess tests in
+    ``tests/test_main.py`` guard this on Python 3.11 and 3.12.
+
+    A pump that died on its own was never cancelled, so a real PTT
+    failure is not mistaken for a shutdown.
+    """
+    return pump_task.cancelling() > 0
 
 
 async def _mark_first_chunk(
@@ -1544,7 +1570,8 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     ``finally`` (which would stop the pynput Listener mid-session).
 
     Exit codes:
-        0 — Ctrl+C / cancellation at the idle wait between turns.
+        0 — Ctrl+C / cancellation at the idle wait between turns, or a
+            shutdown during a turn (``agent.__main__`` then exits 130).
         2 — fatal auth across any provider, or the PTT event stream
             dies / exhausts (continuing would tight-loop into the
             same error on the next ``_next_press`` call).
@@ -1591,6 +1618,8 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
             # per-turn finally can reap it on every exit path,
             # including an STT error before it is spawned.
             press_watcher_task: asyncio.Task[None] | None = None
+            # Whether a stop has a user turn to drop (#143).
+            user_turn_added = False
             # --- Phase 1: idle wait for PRESSED --------------------
             if resume_capture:
                 # #108 C2 hold-to-talk: the previous turn's force
@@ -1613,6 +1642,10 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                     while True:
                         event = await ptt_queue.get()
                         if event is None:
+                            if _shutting_down(pump_task):
+                                # Some cleanup swallowed our own cancel.
+                                # Take the Ctrl+C exit below.
+                                raise asyncio.CancelledError
                             # Pump sentinel: iterator exhausted or raised.
                             # NOTE: #55 may want structured PTT-health
                             # handling here; for now, PTT death is fatal
@@ -1630,9 +1663,8 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                     # SIGINT at idle. On Python 3.11+, ``asyncio.run()``
                     # delivers SIGINT by cancelling the main task, so the
                     # Phase 1 ``await`` sees CancelledError, not KI. We
-                    # treat both as clean idle exits. Mid-stream Phase 5
-                    # cancellation (interrupt-the-response UX) is a
-                    # different concern tracked under #55.
+                    # treat both as clean idle exits. A cancel later in
+                    # the turn goes to the per-turn handler below.
                     print(_GOODBYE)
                     return 0
                 except Exception as e:  # noqa: BLE001 — PTT death is fatal (A2)
@@ -1684,6 +1716,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
 
                 # --- Phase 4: user turn append ---------------------
                 buffer.append(Turn(role="user", content=transcript))
+                user_turn_added = True
                 # #78 writer paths fire after the Turn lands on the
                 # buffer so ``_prior_assistant_text`` sees the previous
                 # assistant Turn as context (or None on the first
@@ -1774,38 +1807,6 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                         buffer,
                         barge_in_source,
                     )
-                except asyncio.CancelledError:
-                    # #55 D3: mid-response Ctrl+C. Under asyncio.run
-                    # SIGINT delivers as task cancellation → CancelledError
-                    # at the next await inside Phase 5. We check
-                    # current_task().uncancel(): if remaining > 0 some
-                    # OTHER source (TaskGroup / wait_for / direct
-                    # task.cancel) still wants us cancelled — don't
-                    # swallow. Zero means it was just our SIGINT and
-                    # we treat it as a per-turn abort: stop speaking,
-                    # drop the pending user turn, stay in the loop.
-                    # Second Ctrl+C still exits because Runner's
-                    # _interrupt_count goes to 2 and raises KI directly.
-                    task = asyncio.current_task()
-                    remaining = task.uncancel() if task is not None else 1
-                    if remaining > 0:
-                        raise
-                    print("\n[stopped]")
-                    _recover_to_listening_from_phase5(machine)
-                    buffer.pop_last()
-                    # #113 R3 F2: a force barge-in may already have set
-                    # ``_force_barge_in_this_turn`` before the stop
-                    # arrived (THINKING-origin or SPEAKING-origin).
-                    # Clearing it here keeps the per-turn drain from
-                    # promoting the handed-off held state to
-                    # ``resume_capture`` — the user pressed Ctrl+C
-                    # (or another cancel landed) so the next turn must
-                    # start from Phase 1, not skip it via hold-to-talk.
-                    # A completed force barge-in with NO cancel still
-                    # keeps the flag and resumes capture via the normal
-                    # ``continue`` out of the ``barged_in`` branch above.
-                    _force_barge_in_this_turn = False
-                    continue
                 except AuthenticationError:
                     # #55 D6: name the env var so the user knows which
                     # key to check in .env (parity with Deepgram/
@@ -1866,6 +1867,41 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                     _recover_to_listening_from_phase5(machine)
                     buffer.pop_last()
                     continue
+            except asyncio.CancelledError:
+                # #55 D3 / #143: Ctrl+C during the turn: recording, the
+                # memory write or the reply. SIGINT arrives as a cancel of
+                # this task, raised at the next await.
+                #
+                # Stopping does not undo a memory write (Phase 4).
+                # aiosqlite runs its calls on a thread, so a COMMIT that
+                # is already queued still happens, and a classifier task
+                # already started keeps running. A memory can therefore be
+                # stored for a turn that is dropped here. That is
+                # accepted, and not rolled back.
+                if _shutting_down(pump_task):
+                    _recover_to_listening_from_phase5(machine)
+                    if user_turn_added:
+                        buffer.pop_last()
+                    raise  # the outer handler says goodbye
+                # uncancel() > 0 means some OTHER source (TaskGroup /
+                # wait_for / direct task.cancel) still wants us cancelled,
+                # so don't swallow it. Zero means it was just the first
+                # Ctrl+C: stop the turn, stay in the loop.
+                task = asyncio.current_task()
+                remaining = task.uncancel() if task is not None else 1
+                if remaining > 0:
+                    raise
+                print("\n[stopped]")
+                _recover_to_listening_from_phase5(machine)
+                if user_turn_added:
+                    buffer.pop_last()
+                # #113 R3 F2: a force barge-in may already have set
+                # ``_force_barge_in_this_turn`` before the stop arrived.
+                # Clear it so the per-turn drain does not turn a key that
+                # is still held into ``resume_capture``: after Ctrl+C the
+                # next turn starts from Phase 1.
+                _force_barge_in_this_turn = False
+                continue
             finally:
                 # Tear down the per-turn watcher so it doesn't eat the
                 # next PRESSED off the pumped queue. On RELEASED-seen
@@ -1931,6 +1967,13 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # caller like any other cancel.
                 if _per_turn_parent_cancelled:
                     raise asyncio.CancelledError()
+    except asyncio.CancelledError:
+        # #143: a shutdown that landed mid-turn. Idle has its own
+        # handler, which returns, so [goodbye] prints once either way.
+        if not _shutting_down(pump_task):
+            raise
+        print(_GOODBYE)
+        return 0
     finally:
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
@@ -1959,6 +2002,7 @@ async def run() -> int:
         0 — clean exit (Ctrl+C at prompt / idle, EOF).
         1 — startup failure (missing API key).
         2 — unrecoverable auth / fatal provider error mid-session.
+        130 — Ctrl+C was pressed while the tool registry was closing.
     """
     # Force UTF-8 on stdout so the em dash in both banners and any
     # non-ASCII in Claude's replies render correctly on Windows
@@ -2056,8 +2100,9 @@ async def run() -> int:
         buffer = _init_session_state()
         await _init_memory_db()
         await warm_encoder()
-        if text_mode:
-            return await text_loop(buffer, registry)
-        return await voice_loop(buffer, registry)
+        code = await (text_loop if text_mode else voice_loop)(buffer, registry)
     finally:
-        await registry.aclose()
+        with hold_sigint() as hold:
+            await registry.aclose()
+    # A held press still ends the process the way Ctrl+C does.
+    return EXIT_INTERRUPTED if hold.pressed else code

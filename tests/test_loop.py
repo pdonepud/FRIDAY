@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 from unittest.mock import MagicMock
 
 import pytest
 
 from agent import audio, ptt, stt, tts
-from agent.buffer import ConversationBuffer
+from agent.buffer import ConversationBuffer, Turn
 from agent.claude import APIConnectionError, AuthenticationError, RateLimitError
 from agent.events import TextDelta, ToolFinished, ToolStarted, TurnEnd
 from agent.tools import ToolRegistry, ToolResult, ToolSpec
@@ -7027,3 +7028,208 @@ async def test_text_ctrl_c_beats_a_tool_that_swallows_the_cancel(
     out = capsys.readouterr().out
     assert "[goodbye]" in out
     assert "Two are due." not in out
+
+
+# =================================================================
+# #143 — Ctrl+C: stopping a turn vs. ending the session
+# =================================================================
+
+
+def _cancel_like_the_runner(test_task: asyncio.Task) -> None:
+    """Cancel every task at once, as ``asyncio.Runner.close()`` does."""
+    for task in asyncio.all_tasks():
+        if task is not test_task:
+            task.cancel()
+
+
+def _interrupt_first_turn(monkeypatch, stage, act):
+    """A rig on which ``act(rig)`` runs once while turn 1 is in ``stage``,
+    which then waits forever. The next turn is a plain one."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN, _PLAIN_TURN)
+    rig.on["turn end"] = lambda: rig.key(_PRESS, _RELEASE)
+    calls = 0
+
+    def _wrap(target, real):
+        async def _wrapped(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                rig.main = rig.main or asyncio.current_task()
+                act(rig)
+                await asyncio.Event().wait()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(target, _wrapped)
+
+    import agent.loop as _loop
+
+    # The rig learns the queue from the press watcher, which a turn
+    # stopped before Phase 5 never starts.
+    real_release = _loop._watch_release
+
+    async def _watch_release(queue, released):
+        rig.ptt_queue = queue
+        await real_release(queue, released)
+
+    monkeypatch.setattr("agent.loop._watch_release", _watch_release)
+
+    if stage == "recording":
+        _wrap("agent.stt.transcribe", stt.transcribe)
+    elif stage == "memory write":
+        _wrap("agent.loop.process_turn_for_memory", _loop.process_turn_for_memory)
+    else:
+        _wrap("agent.audio.playback", audio.playback)
+    return rig
+
+
+_STAGES = pytest.mark.parametrize("stage", ["recording", "memory write", "reply"])
+
+
+@_STAGES
+async def test_first_ctrl_c_stops_the_turn_and_the_next_one_works(monkeypatch, capsys, stage):
+    import agent.loop as _loop
+
+    rig = _interrupt_first_turn(monkeypatch, stage, lambda rig: rig.main.cancel())
+    # An older exchange: a stop must not pop a turn it did not add.
+    rig.buffer.append(Turn(role="user", content="before"))
+    rig.buffer.append(Turn(role="assistant", content="Yes."))
+    seen_cancelling: list[int] = []
+    real_drain = _loop._drain_ptt_queue
+
+    def _drain(queue, held):
+        seen_cancelling.append(asyncio.current_task().cancelling())
+        return real_drain(queue, held)
+
+    monkeypatch.setattr("agent.loop._drain_ptt_queue", _drain)
+
+    assert await _run_voice_until_done() == 2  # the PTT script ran out
+    out = capsys.readouterr().out
+    assert out.count("[stopped]") == 1
+    assert "[goodbye]" not in out
+    turns = rig.turns()
+    assert turns[:2] == [("user", "before"), ("assistant", "Yes.")]
+    assert [role for role, _ in turns[2:]] == ["user", "assistant"]
+    assert turns[-1] == ("assistant", "Fine.")
+    # The stop took its cancel back, so the next one starts from zero.
+    assert seen_cancelling == [0, 0]
+
+
+@_STAGES
+async def test_shutdown_during_a_turn_says_goodbye_once(monkeypatch, capsys, stage):
+    test_task = asyncio.current_task()
+    rig = _interrupt_first_turn(monkeypatch, stage, lambda _rig: _cancel_like_the_runner(test_task))
+    rig.on.clear()  # no next turn to press for
+    rig.buffer.append(Turn(role="user", content="before"))
+    rig.buffer.append(Turn(role="assistant", content="Yes."))
+
+    assert await _run_voice_until_done() == 0
+    out = capsys.readouterr().out
+    assert out.count("[goodbye]") == 1
+    assert "[stopped]" not in out
+    assert "[ptt]" not in out
+    assert rig.turns() == [("user", "before"), ("assistant", "Yes.")]
+
+
+async def test_an_outside_cancel_while_recording_is_not_swallowed(monkeypatch, capsys):
+    """Two cancels: one is not ours, and the pump is untouched."""
+
+    def _twice(rig):
+        rig.main.cancel()
+        rig.main.cancel()
+
+    _interrupt_first_turn(monkeypatch, "recording", _twice)
+    from agent.loop import run
+
+    task = asyncio.create_task(run())
+    await asyncio.wait({task}, timeout=5.0)
+    assert task.cancelled()
+    out = capsys.readouterr().out
+    assert "[stopped]" not in out
+    assert "[goodbye]" not in out
+
+
+async def test_cancelled_pump_at_idle_is_a_shutdown_not_a_ptt_failure(monkeypatch, capsys):
+    """Some cleanup swallowed ``voice_loop``'s own cancel, so idle only
+    sees the sentinel of the pump the runner cancelled."""
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN, _PLAIN_TURN)
+
+    def _cancel_pump():
+        (pump,) = (t for t in asyncio.all_tasks() if t.get_name() == "voice-loop-ptt-pump")
+        pump.cancel()
+
+    rig.on["turn end"] = _cancel_pump
+    assert await _run_voice_until_done() == 0
+    out = capsys.readouterr().out
+    assert out.count("[goodbye]") == 1
+    assert "[ptt]" not in out
+
+
+@pytest.mark.parametrize(
+    ("ending", "message"),
+    [
+        ([("raise", OSError("hook died"))], "[ptt] OSError: hook died"),
+        ([], "[ptt] event stream ended at idle wait"),
+    ],
+    ids=["raised", "ended"],
+)
+async def test_a_dead_pump_is_still_a_ptt_failure(monkeypatch, capsys, ending, message):
+    _VoiceRig(monkeypatch, _PLAIN_TURN)
+    monkeypatch.setattr("agent.ptt.events", lambda: _scripted_async_gen(ending))
+    assert await _run_voice_until_done() == 2
+    out = capsys.readouterr().out
+    assert message in out
+    assert "[goodbye]" not in out
+
+
+@pytest.fixture
+def sigint_calls():
+    """A recording SIGINT handler: ``(calls, handler)``."""
+    calls: list[int] = []
+
+    def _handler(signum, _frame):
+        calls.append(signum)
+
+    before = signal.signal(signal.SIGINT, _handler)
+    yield calls, _handler
+    signal.signal(signal.SIGINT, before)
+
+
+async def _run_text_until_eof(monkeypatch):
+    from agent.loop import run
+
+    _set_text_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    _make_input_script(monkeypatch, [EOFError()])
+    return await run()
+
+
+async def test_run_holds_ctrl_c_while_the_registry_closes(monkeypatch, sigint_calls):
+    calls, _handler = sigint_calls
+
+    async def _aclose(self):
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr("agent.loop.ToolRegistry.aclose", _aclose)
+    assert await _run_text_until_eof(monkeypatch) == 130
+    assert calls == []
+
+
+async def test_run_ends_the_hold_as_soon_as_the_registry_is_closed(monkeypatch, sigint_calls):
+    calls, handler = sigint_calls
+    assert await _run_text_until_eof(monkeypatch) == 0
+    assert signal.getsignal(signal.SIGINT) is handler
+    signal.raise_signal(signal.SIGINT)
+    assert calls == [signal.SIGINT]
+
+
+async def test_run_puts_the_sigint_handler_back_when_closing_fails(monkeypatch, sigint_calls):
+    _calls, handler = sigint_calls
+
+    async def _aclose(self):
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr("agent.loop.ToolRegistry.aclose", _aclose)
+    with pytest.raises(RuntimeError, match="close failed"):
+        await _run_text_until_eof(monkeypatch)
+    assert signal.getsignal(signal.SIGINT) is handler
