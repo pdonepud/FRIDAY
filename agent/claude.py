@@ -32,6 +32,7 @@ mandatory finalization flush at generator close, not by the
 boundary regex).
 """
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -58,7 +59,7 @@ from agent.models import MODEL
 # annotation. Does not relax ADR-0002's seam rule — agent.tools still
 # never imports from agent.claude.
 if TYPE_CHECKING:
-    from agent.tools import ToolRegistry
+    from agent.tools import ToolRegistry, ToolResult
 
 __all__ = [
     "APIConnectionError",
@@ -183,6 +184,25 @@ def _get_client() -> AsyncAnthropic:
     if _client is None:
         _client = AsyncAnthropic()
     return _client
+
+
+def _cancel_count() -> int:
+    """Return the current task's ``cancelling()`` count."""
+    task = asyncio.current_task()
+    return task.cancelling() if task is not None else 0
+
+
+def _unless_cancelled(result: "ToolResult", cancels_before: int) -> "ToolResult":
+    """Return ``result``, unless a cancel landed while the tool ran.
+
+    A tool can turn its cancel into a result or an ordinary error, which
+    ``dispatch`` maps to "Tool crashed". The caller has given up on the
+    turn, so another round must not start (#122). A dispatch timeout
+    doesn't count: ``asyncio.timeout`` takes its own cancel back.
+    """
+    if _cancel_count() > cancels_before:
+        raise asyncio.CancelledError
+    return result
 
 
 async def stream_turn(
@@ -406,7 +426,11 @@ async def stream_turn(
         # CancelledError here propagates through the generator
         # without stitching a tool_result — nothing has been appended
         # yet, so the loop tears cleanly and the whole turn ends.
-        result = await registry.dispatch(tool_block.name, tool_block.input or {})
+        cancels_before = _cancel_count()
+        result = _unless_cancelled(
+            await registry.dispatch(tool_block.name, tool_block.input or {}),
+            cancels_before,
+        )
         yield ToolFinished(tool_block.name, result.is_error)
 
         # Append the assistant's content verbatim — includes any

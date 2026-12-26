@@ -6,7 +6,7 @@ nothing else writes state.
 
 ## States
 
-``IDLE → LISTENING → THINKING → SPEAKING ↔ BARGE_IN → LISTENING``
+``IDLE → LISTENING → THINKING ⇄ SPEAKING → BARGE_IN → LISTENING``
 
 * ``IDLE`` — pre-first-turn and the brief gap after the loop exits.
   Not re-entered during the session except on disconnect/timeout.
@@ -41,6 +41,8 @@ nothing else writes state.
   edge — see below)
 * ``SPEAKING → BARGE_IN``
 * ``SPEAKING → LISTENING`` (clean turn end)
+* ``SPEAKING → THINKING`` (#122, ADR-0008 Decision 7: a tool is about
+  to run and what Lily said before it has finished playing)
 * ``BARGE_IN → LISTENING``
 
 Everything else — including self-transitions like
@@ -85,8 +87,8 @@ tested against the canonical set. Valid values:
 * ``"loop"`` — ``voice_loop`` drove this transition at a phase
   boundary (clean turn progression: IDLE→LISTENING on first PRESS,
   LISTENING→THINKING at LLM start, THINKING→SPEAKING at playback
-  start, SPEAKING→LISTENING on clean end, BARGE_IN→LISTENING after
-  cancel completes)
+  start, SPEAKING→THINKING before a tool runs, SPEAKING→LISTENING on
+  clean end, BARGE_IN→LISTENING after cancel completes)
 * ``"vad"`` — voice-activity-detector signal (reserved for future)
 * ``"flux"`` — Flux-emitted event (StartOfTurn confirmation,
   EagerEndOfTurn, TurnResumed). SPEAKING→BARGE_IN fires with this
@@ -132,8 +134,8 @@ Observer = Callable[[TurnState, TurnState, str, Any], None]
 
 
 # Legal transition set, encoded exactly as #72 dictates (+ #113 for
-# the THINKING -> BARGE_IN edge). See module docstring for the
-# rationale on each edge.
+# the THINKING -> BARGE_IN edge and #122 for SPEAKING -> THINKING).
+# See module docstring for the rationale on each edge.
 _LEGAL_TRANSITIONS: frozenset[tuple[TurnState, TurnState]] = frozenset(
     {
         (TurnState.IDLE, TurnState.LISTENING),
@@ -149,6 +151,8 @@ _LEGAL_TRANSITIONS: frozenset[tuple[TurnState, TurnState]] = frozenset(
         (TurnState.THINKING, TurnState.BARGE_IN),
         (TurnState.SPEAKING, TurnState.BARGE_IN),
         (TurnState.SPEAKING, TurnState.LISTENING),
+        # #122: between tool rounds, once playback has drained.
+        (TurnState.SPEAKING, TurnState.THINKING),
         (TurnState.BARGE_IN, TurnState.LISTENING),
     }
 )

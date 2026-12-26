@@ -261,6 +261,16 @@ Rejected per AGENT.md §Architecture direction — sub-agents are architecturall
 
 Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `ToolStarted` / `ToolFinished` events referencing registry types and calls `registry.dispatch` directly, so the two cannot land in parallel. Issue 4 (#113) can land anytime. Issue 5 depends on 2 + 3 + 4. Issue 6 (Canvas + `system_prompt.py` rewrite) depends on 5 and lands first among the tool PRs — the prompt rewrite that announces tools exist cannot ship until a tool is actually registered, which rules out shipping stocks or commute before Canvas. Issues 7 (stocks) and 8 (commute) depend on 6 and can land in parallel once Canvas is in. Issue 9 (E2E) depends on 6 + 7 + 8.
 
+**Notes from the loop wiring (#122, 2026-12-25):**
+
+- **Round boundary.** A tool starts only after the text before it has finished playing. `voice_loop` then closes that round's detector and mic and, without suspending, checks for a Ctrl+C that some cleanup swallowed and for a barge-in. Only then does SPEAKING → THINKING fire. A round with no text stays in THINKING.
+- **Check before every resume.** Voice checks for a barge-in or a Ctrl+C immediately before every resume of `stream_turn`, not after particular event types. A resume can start a tool or a Claude request, and neither can be taken back. There is one resume point, and nothing can run between the check and the call.
+- **Queue ownership.** One press watcher lives for the whole turn and is the only reader of the push-to-talk queue until the turn ends. It is reaped after the Claude stream has closed, so a press during the close still counts towards hold-to-talk. The boundary reads the watcher's signal, never the queue.
+- **Cancel during tools.** The tool runs inside the next round's playback task, before any audio. The THINKING-origin cancel from #113 therefore covers it: a press or Ctrl+C cancels the tool, closes `stream_turn`, plays nothing further and drops the user turn, even if an acknowledgement was already spoken.
+- **Tools that swallow a cancel.** `stream_turn` re-raises `CancelledError` when a cancel landed during `dispatch`, even if the tool turned it into a result or an ordinary error. Otherwise the next round would start for a turn nobody is waiting for. A dispatch timeout is not a cancel.
+- **Joined text.** Rounds are stored as one assistant turn, with a single space between them when neither side has whitespace. The space is stored, not spoken.
+- **No reply.** Voice prints `[no reply]` and drops the turn only when nothing was audible in the whole turn. A silent last round after a spoken one keeps the text.
+
 **Tuning constants (all `TODO(#NN-tuning)`):**
 
 - `_TOOL_ROUND_CAP = 3` in the seam.
