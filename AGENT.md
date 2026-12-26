@@ -82,24 +82,27 @@ Direct tools on a single FRIDAY agent. The three tools above live in
 via a tool registry.
 
 ### Target end-state (post-baseline)
-Sub-agent architecture. Each domain gets its own specialist agent
-with its own prompt and its own tool subset, reporting back to
-FRIDAY-main. Planned split:
+One conversational agent. Lily (FRIDAY-main) stays the only
+orchestrator for everything outside finance; non-finance workflows are
+playbooks, not agents (ADR-0009). Finance is the one planned
+specialist, with its own prompt and its own tool subset, reporting
+back to FRIDAY-main.
 
 - **Finance sub-agent** — stock research, eventually trade execution.
   Hard-isolated; strictest safety rails; no other agent can call its
   tools.
-- **Canvas sub-agent** — assignment lookup, deadline tracking, course
-  info.
-- **Commute sub-agent** — departure planning, route lookups (cycling / driving).
+- **Playbooks** — Canvas, commute, work schedule and weekly planning.
+  Plain Python modules exposed as normal registry tools: a bounded,
+  versioned sequence of reads and deterministic transforms with a typed
+  result. Read-only. No second model session, no access to finance
+  tools or credentials.
 - **FRIDAY-main** — conversation, personality, delegation, memory.
 
-**Why not sub-agents on day one:** sub-agents are architecturally
-identical to a single agent, just with narrower scope. Building the
-hand-off protocol against a moving target (before we know what the
-main agent looks like) means tearing it down and rebuilding. The
-document's discipline — "build the baseline, then extend" — applies
-literally here.
+**Why playbooks, not sub-agents:** these workflows are short read
+sequences plus date and time arithmetic. Code computes schedules and
+conflicts and validates them; the model explains the result. A future
+non-finance specialist needs its own ADR with evidence of independent
+work or a real isolation need.
 
 ## Stack
 
@@ -224,8 +227,11 @@ document:
   commute).
 - **Tier 6** — Heartbeat / proactive behavior.
 - **Tier 7** — Confirmation gate, config, audit, kill switch.
-- **Beyond** — Sub-agents, face (rebuilt dashboard UI), always-on host,
-  future-vision items.
+- **Tier 8** — Playbooks + knowledge layer.
+- **Tier 9** — MoneyFlow (read-only).
+- **Tier 10** — Face (rebuilt voice-first UI).
+- **Backlog** (not scheduled) — paper trading (#130), OpenAI backup
+  voice (#131), always-on host (#132).
 
 Each tier ends with a verification step. Don't start a tier until the
 previous one works on its own. Don't fuse tiers together. Text first,

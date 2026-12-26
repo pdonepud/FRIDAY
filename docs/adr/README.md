@@ -23,6 +23,7 @@ ADRs are numbered sequentially starting at 0001. Filenames follow `NNNN-kebab-ca
 - [0006 — Memory architecture](./0006-memory-architecture.md) — Accepted
 - [0007 — Context assembly and token budget](./0007-context-assembly.md) — Accepted (amended 2026-12-01 by ADR-0008 for tool-definition fixed cost)
 - [0008 — Tool architecture](./0008-tool-architecture.md) — Proposed (amended 2026-12-20 for commute mode)
+- [0009 — Playbook-first capability composition](./0009-playbook-first-capability-composition.md) — Proposed (refines 0008 and the non-finance part of AGENT.md §Architecture direction)
 
 ## When to write an ADR
 
