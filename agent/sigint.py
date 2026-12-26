@@ -42,11 +42,18 @@ def hold_sigint(ceiling_s: float = SIGINT_HOLD_CEILING_S) -> Iterator[SigintHold
     put back on every exit, unless something else has replaced ours in
     the meantime.
 
+    Holds may overlap and end in any order. Each one remembers the
+    handler from before the first hold, never another hold's, so the last
+    to end cannot leave a finished hold installed. The price is that a
+    newer hold ending first also ends the older one's protection.
+
     Does nothing off the main thread, where Python does not allow signal
     handlers, or when there is no Python handler to put back.
     """
     hold = SigintHold()
-    previous = signal.getsignal(signal.SIGINT)
+    installed = signal.getsignal(signal.SIGINT)
+    # If that is an older hold's handler, take the one it replaced.
+    previous = getattr(installed, "replaced_handler", installed)
     if threading.current_thread() is not threading.main_thread() or not callable(previous):
         yield hold
         return
@@ -57,6 +64,8 @@ def hold_sigint(ceiling_s: float = SIGINT_HOLD_CEILING_S) -> Iterator[SigintHold
         hold.pressed = True
         if time.monotonic() >= ends_at:
             previous(signum, frame)
+
+    _on_sigint.replaced_handler = previous
 
     try:
         signal.signal(signal.SIGINT, _on_sigint)

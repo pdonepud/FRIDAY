@@ -1697,6 +1697,8 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
 
             try:
                 # --- Phase 2: transcribe ---------------------------
+                current = asyncio.current_task()
+                cancels_before = current.cancelling() if current is not None else 0
                 try:
                     transcript = await stt.transcribe(audio.capture(), ptt_release)
                 except (stt.STTAuthError, stt.STTForceEndTurnUnsupported) as e:
@@ -1708,6 +1710,14 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 except (stt.STTFatal, stt.STTError) as e:
                     print(f"\n[stt] {e}")
                     continue
+
+                # A Ctrl+C that lands while ``transcribe`` reaps its own
+                # tasks is absorbed there, and it returns as if nothing
+                # happened. Take the stop path below, before the turn is
+                # stored or the memory writer runs. No ``await`` may come
+                # between ``transcribe`` and this check.
+                if current is not None and current.cancelling() > cancels_before:
+                    raise asyncio.CancelledError
 
                 # --- Phase 3: empty-transcript short-circuit -------
                 if transcript == "":

@@ -7042,9 +7042,12 @@ def _cancel_like_the_runner(test_task: asyncio.Task) -> None:
             task.cancel()
 
 
-def _interrupt_first_turn(monkeypatch, stage, act):
+def _interrupt_first_turn(monkeypatch, stage, act, *, absorbed_result=None):
     """A rig on which ``act(rig)`` runs once while turn 1 is in ``stage``,
-    which then waits forever. The next turn is a plain one."""
+    which then waits forever. The next turn is a plain one.
+
+    With ``absorbed_result``, the stage swallows the cancel and returns
+    that instead."""
     rig = _VoiceRig(monkeypatch, _PLAIN_TURN, _PLAIN_TURN)
     rig.on["turn end"] = lambda: rig.key(_PRESS, _RELEASE)
     calls = 0
@@ -7056,7 +7059,12 @@ def _interrupt_first_turn(monkeypatch, stage, act):
             if calls == 1:
                 rig.main = rig.main or asyncio.current_task()
                 act(rig)
-                await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    if absorbed_result is None:
+                        raise
+                    return absorbed_result
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(target, _wrapped)
@@ -7128,6 +7136,48 @@ async def test_shutdown_during_a_turn_says_goodbye_once(monkeypatch, capsys, sta
     assert "[stopped]" not in out
     assert "[ptt]" not in out
     assert rig.turns() == [("user", "before"), ("assistant", "Yes.")]
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["stop", "shutdown"])
+@pytest.mark.parametrize("transcript", ["remember that I like tea", ""], ids=["text", "empty"])
+async def test_ctrl_c_absorbed_by_transcribe_still_stops_the_turn(
+    monkeypatch, capsys, transcript, shutdown
+):
+    """``transcribe``'s own cleanup can swallow our cancel and return the
+    transcript anyway. That turn must not be stored or remembered."""
+    test_task = asyncio.current_task()
+
+    def _act(rig):
+        if shutdown:
+            _cancel_like_the_runner(test_task)
+        else:
+            rig.main.cancel()
+
+    rig = _interrupt_first_turn(monkeypatch, "recording", _act, absorbed_result=transcript)
+    if shutdown:
+        rig.on.clear()  # no next turn to press for
+    remembered: list[str] = []
+
+    async def _writer(_db_path, text, **_kwargs):
+        remembered.append(text)
+
+    monkeypatch.setattr("agent.loop.process_turn_for_memory", _writer)
+
+    code = await _run_voice_until_done()
+    out = capsys.readouterr().out
+    assert "[no speech]" not in out
+    if shutdown:
+        assert code == 0
+        assert out.count("[goodbye]") == 1
+        assert "[stopped]" not in out
+        assert rig.turns() == []
+        assert remembered == []
+    else:
+        assert code == 2  # the PTT script ran out
+        assert out.count("[stopped]") == 1
+        # Only the next turn was stored and remembered.
+        assert rig.turns() == [("user", "question 1"), ("assistant", "Fine.")]
+        assert remembered == ["question 1"]
 
 
 async def test_an_outside_cancel_while_recording_is_not_swallowed(monkeypatch, capsys):

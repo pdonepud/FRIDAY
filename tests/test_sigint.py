@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import signal
 import threading
 
@@ -58,7 +59,7 @@ def test_press_after_the_ceiling_reaches_the_previous_handler(seen):
 
 def test_ending_a_hold_leaves_a_newer_one_in_place(seen):
     """``run()``'s hold can end after ``main()``'s has started."""
-    calls, _handler = seen
+    calls, handler = seen
     older, newer = hold_sigint(), hold_sigint()
     older.__enter__()
     held = newer.__enter__()
@@ -67,6 +68,29 @@ def test_ending_a_hold_leaves_a_newer_one_in_place(seen):
     assert held.pressed
     assert calls == []
     newer.__exit__(None, None, None)
+    assert signal.getsignal(signal.SIGINT) is handler
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))), ids=str)
+def test_overlapping_holds_restore_the_handler_in_any_exit_order(seen, order):
+    """0 is the oldest hold. Three, because with two a hold that remembers
+    its neighbour's handler can still get it right by luck."""
+    calls, handler = seen
+    holds = [hold_sigint() for _ in range(3)]
+    for hold in holds:
+        hold.__enter__()
+    _press()
+    assert calls == []
+    for i in order:
+        holds[i].__exit__(None, None, None)
+    assert signal.getsignal(signal.SIGINT) is handler
+
+
+def test_press_after_a_newer_holds_ceiling_skips_the_older_hold(seen):
+    calls, _handler = seen
+    with hold_sigint(), hold_sigint(ceiling_s=0):
+        _press()
+        assert calls == [signal.SIGINT]
 
 
 def test_off_the_main_thread_it_does_nothing(seen):

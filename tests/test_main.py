@@ -324,6 +324,57 @@ def test_main_holds_ctrl_c_only_while_the_runner_closes(monkeypatch, default_sig
         signal.raise_signal(signal.SIGINT)
 
 
+def _return_then_press_in_teardown(code, log):
+    """A ``run()`` that returns ``code`` and leaves a task behind, whose
+    cleanup is interrupted while the runner closes."""
+
+    async def _leftover():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("cleaned up")
+
+    async def _run():
+        log.append(asyncio.create_task(_leftover()))
+        await asyncio.sleep(0)  # let it start
+        log.clear()
+        return code
+
+    return _run
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_ctrl_c_in_teardown_after_a_normal_return(monkeypatch, default_sigint, code):
+    """The teardown completes and ``run()``'s exit code stands."""
+    import agent.__main__ as agent_main
+
+    log: list = []
+    monkeypatch.setattr(agent_main, "run", _return_then_press_in_teardown(code, log))
+
+    assert agent_main.main() == code
+    assert log == ["cleaned up"]
+    assert signal.getsignal(signal.SIGINT) is default_sigint
+
+
+def test_exit_code_stands_when_a_press_outlasts_the_hold(monkeypatch, default_sigint):
+    """Past the ceiling the teardown is cut short, but ``run()`` had
+    already returned, so this is still not a session ended by Ctrl+C."""
+    import agent.__main__ as agent_main
+
+    log: list = []
+    monkeypatch.setattr(agent_main, "run", _return_then_press_in_teardown(2, log))
+    monkeypatch.setattr(
+        agent_main, "hold_sigint", functools.partial(agent_main.hold_sigint, ceiling_s=0)
+    )
+
+    assert agent_main.main() == 2
+    gc.collect()  # as in the test below
+    assert log == []
+
+
 def test_main_puts_the_handler_back_when_closing_fails(monkeypatch, default_sigint):
     import agent.__main__ as agent_main
 
