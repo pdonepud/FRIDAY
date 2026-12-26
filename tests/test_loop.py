@@ -6809,6 +6809,59 @@ async def test_voice_closes_stream_turn_before_the_turn_ends(monkeypatch, capsys
     assert "[err]" not in out
 
 
+@pytest.mark.parametrize("how", ["hold", "tap", "ctrl_c"])
+async def test_voice_interrupt_while_the_stream_closes(monkeypatch, capsys, how):
+    """CodeRabbit on #144, third review: the interrupt lands while the
+    Claude stream's ``aclose`` is suspended, after a clean reply. The
+    press watcher is still alive, so a held key records the next turn."""
+    import agent.loop as _loop
+
+    rig = _VoiceRig(monkeypatch, *[_PLAIN_TURN] * (2 if how == "hold" else 1))
+    scripted = _loop.stream_turn
+
+    class _SlowClose:
+        def __init__(self, *args):
+            self._gen = scripted(*args)
+
+        def __aiter__(self):
+            return self
+
+        def __anext__(self):
+            return self._gen.__anext__()
+
+        async def aclose(self):
+            await self._gen.aclose()
+            if "stream closing" in rig.log:
+                return
+            rig.note("stream closing")
+            if how == "ctrl_c":
+                rig.main.cancel()
+            else:
+                rig.key(_PRESS, *([_RELEASE] if how == "tap" else []))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            rig.note("stream closed")
+
+    monkeypatch.setattr("agent.loop.stream_turn", _SlowClose)
+    await _run_voice_until_done()
+
+    out = capsys.readouterr().out
+    assert rig.log.index("drained") < rig.log.index("stream closing")
+    if how == "ctrl_c":
+        assert "stream closed" not in rig.log, "the close must have been interrupted"
+        assert out.count("[stopped]") == 1
+        assert rig.turns() == []
+        assert rig.log.count("watch off") == 1
+        assert rig.listens == 1
+    else:
+        # The reply had finished, so it is kept and nothing is barged in.
+        assert "[barged in]" not in out
+        assert rig.turns()[:2] == [("user", "question 1"), ("assistant", "Fine.")]
+        assert rig.listens == (2 if how == "hold" else 1)
+        # The watcher returns by itself once it has read the press.
+        assert rig.log.index("stream closing") < rig.log.index("watch off")
+
+
 async def test_voice_registry_reaches_build_messages_and_stream_turn(monkeypatch):
     """Tool schemas count toward the context budget, and Claude is asked
     with the registry ``run()`` built."""

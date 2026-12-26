@@ -910,17 +910,19 @@ async def _speak_turn(
 ) -> _SegmentOutcome:
     """Speak a whole turn: one segment, plus one per spoken tool round.
 
-    Owns the per-turn cleanup. ``press_watcher_task`` lives across all
-    segments and is reaped here, then ``events`` is closed, on every
-    exit path. ``voice_loop`` settles the buffer only after that.
+    Owns the per-turn cleanup: on every exit path ``events`` is closed,
+    then ``press_watcher_task`` is reaped. The watcher goes last because
+    closing the Claude stream can take a while, and a press during it
+    must still count towards hold-to-talk. ``voice_loop`` settles the
+    buffer only after that.
     """
     current = asyncio.current_task()
     cancels_before = current.cancelling() if current is not None else 0
-    async with contextlib.aclosing(
-        _TurnSegments(events, machine.barge_in_event, current, cancels_before)
-    ) as segments:
-        outcome: _SegmentOutcome | None = None
-        try:
+    outcome: _SegmentOutcome | None = None
+    try:
+        async with contextlib.aclosing(
+            _TurnSegments(events, machine.barge_in_event, current, cancels_before)
+        ) as segments:
             while outcome is None:
                 outcome = _after_segment(
                     await _speak_segment(
@@ -933,17 +935,17 @@ async def _speak_turn(
                     barge_in_source,
                     cancels_before,
                 )
-        finally:
-            # Inline await, and the parent-cancel check, for the
-            # reasons given in ``_cancel_child``.
-            _before = _cancel_child(press_watcher_task)
-            with contextlib.suppress(Exception):
-                try:
-                    await press_watcher_task
-                except asyncio.CancelledError:
-                    pass
-            if _parent_cancel_landed(_before):
-                raise asyncio.CancelledError
+    finally:
+        # Inline await, and the parent-cancel check, for the
+        # reasons given in ``_cancel_child``.
+        _before = _cancel_child(press_watcher_task)
+        with contextlib.suppress(Exception):
+            try:
+                await press_watcher_task
+            except asyncio.CancelledError:
+                pass
+        if _parent_cancel_landed(_before):
+            raise asyncio.CancelledError
     return outcome
 
 
@@ -1461,8 +1463,8 @@ def _finish_turn(
     # cleanup still ``await``s a handful of children
     # (``first_chunk_waiter``, ``barge_in_waiter_pre``,
     # ``phase5_tasks``, ``synth_iter.aclose``,
-    # ``barge_in_mic.aclose``) before ``_speak_turn``
-    # reaps the watcher. A PRESSED delivered to
+    # ``barge_in_mic.aclose``), and the Claude stream
+    # closes, before ``_speak_turn`` reaps the watcher. A PRESSED delivered to
     # the pump during any of those awaits is consumed
     # by ``_watch_press_mid_turn`` before cancellation,
     # which writes ``"force"`` into ``barge_in_source``
