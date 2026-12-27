@@ -185,7 +185,7 @@ async def test_extended_price_older_than_the_close_is_left_out():
 
 
 async def test_foreign_close_is_named_by_the_exchange_day():
-    """Hong Kong's Monday close is at midnight here."""
+    """It is still Sunday here when Hong Kong trades on Monday."""
     content = await ask_ok(
         quote(
             symbol="0700.HK",
@@ -299,6 +299,29 @@ async def test_at_most_five_headlines_without_repeats():
 )
 async def test_title_cleaning_keeps_tickers_and_facts(title, expected):
     assert f'- "{expected}" | ' in await ask_ok(news=[article(title)])
+
+
+_NO_TITLE = {"id": "1", "content": {"contentType": "STORY", "title": None}}
+
+
+@pytest.mark.parametrize(
+    "news",
+    [[_NO_TITLE], [article("\x07\u202e\n")], [_NO_TITLE, None, article(" ")]],
+    ids=["no title", "control characters", "all rejected"],
+)
+async def test_news_with_nothing_usable_was_not_read(news):
+    content = await ask_ok(news=news)
+    assert content.startswith("INCOMPLETE: the news couldn't be read. Say so.")
+    assert "Yahoo returned none" not in content
+
+
+async def test_usable_headlines_survive_bad_neighbours():
+    news = [_NO_TITLE, article("Chips rally"), article("\x07"), article("Rates hold steady")]
+    content = await ask_ok(news=news)
+    assert "INCOMPLETE" not in content
+    assert "Headlines: 2 shown." in content
+    assert '- "Chips rally"' in content
+    assert '- "Rates hold steady"' in content
 
 
 async def test_unusable_news_items_are_skipped():
@@ -511,6 +534,35 @@ async def test_busy_worker_closes_the_session_when_it_ends(monkeypatch):
     finally:
         release.set()
     await asyncio.wait_for(call, 5)
+    assert closed == [True]
+
+
+def test_session_loaded_after_the_close_is_closed(monkeypatch, tmp_path):
+    """A paused loader: shutdown comes before there is a session."""
+    loading, release, closed = threading.Event(), threading.Event(), []
+
+    def _pause(_path):
+        loading.set()
+        assert release.wait(20), "never released"
+
+    fake = SimpleNamespace(set_tz_cache_location=_pause)
+    session = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setitem(sys.modules, "yfinance", fake)
+    monkeypatch.setattr(stocks, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(stocks, "_bounded_session", lambda _base: session)
+    source = stocks._Yahoo()
+    loader = source.preload()
+    try:
+        assert loading.wait(5)
+        began = time.monotonic()
+        source.close()
+        assert time.monotonic() - began < 1  # doesn't wait for the loader
+        assert loader.is_alive()
+        assert closed == []
+    finally:
+        release.set()
+    loader.join(5)
+    assert source._session is session
     assert closed == [True]
 
 

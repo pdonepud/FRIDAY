@@ -234,7 +234,7 @@ class _Yahoo:
         self._loaded = threading.Event()
         self._yf: Any = None
         self._session: Any = None
-        self._lock = threading.Lock()  # guards the two flags
+        self._lock = threading.Lock()  # guards the session handover
         self._fetching = False
         self._close_requested = False
 
@@ -256,8 +256,13 @@ class _Yahoo:
             logging.getLogger("yfinance").setLevel(logging.CRITICAL + 1)
             # Despite the name this moves the cookie and ISIN caches too.
             yfinance.set_tz_cache_location(str(get_data_dir() / "yfinance"))
-            self._session = _bounded_session(Session)
+            session = _bounded_session(Session)
             self._yf = yfinance
+            with self._lock:
+                self._session = session
+                close = self._close_requested
+            if close:  # shutdown came first, and had nothing to close
+                self._close_session()
         except Exception as exc:
             _log.warning("couldn't load yfinance: %s", type(exc).__name__)
         finally:
@@ -408,7 +413,9 @@ def _parse_report(raw: RawLookup, symbol: str, now: datetime) -> StockReport:
         gaps.append("the time of the price is missing")
     if regular.base is None:
         gaps.append("the previous close is missing, so the change is unknown")
-    if raw.news is None:
+    headlines = _headlines(raw.news or [])
+    # Articles that all turn out unusable are a failed read, not "no news".
+    if raw.news is None or (raw.news and not headlines):
         gaps.append("the news couldn't be read")
 
     unit = quote.get("currency")
@@ -434,7 +441,7 @@ def _parse_report(raw: RawLookup, symbol: str, now: datetime) -> StockReport:
         exchange_zone=_zone(quote.get("exchangeTimezoneName")),
         delay_minutes=int(delay) if delay and 0 < delay < 1440 else 0,
         decimals=int(min(max(hint or 2, 2), 6)),
-        headlines=_headlines(raw.news or []),
+        headlines=headlines,
         gaps=tuple(gaps),
     )
 
