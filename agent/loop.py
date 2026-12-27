@@ -114,8 +114,9 @@ from agent.session import (
     register_shutdown_save,
 )
 from agent.sigint import EXIT_INTERRUPTED, hold_sigint
-from agent.system_prompt import SYSTEM_PROMPT
+from agent.system_prompt import build_system_prompt
 from agent.tools import ToolRegistry
+from agent.tools.canvas import canvas_tools
 from agent.turn_state import TurnState, TurnStateMachine
 
 _log = logging.getLogger("agent.loop")
@@ -749,6 +750,7 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     :func:`_init_session_state`. ``run()`` also owns ``registry``'s
     lifecycle; this loop only reads it.
     """
+    system_prompt = build_system_prompt(registry)
     print(_BANNER)
     try:
         while True:
@@ -780,7 +782,7 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
             # call boundary. Replaces the ad-hoc #101 CR R2
             # ``_as_user_first_messages`` strip.
             assembled_system, assembled_messages = await build_messages(
-                user, buffer, SYSTEM_PROMPT, tool_schemas=registry.spec_for_claude()
+                user, buffer, system_prompt, tool_schemas=registry.spec_for_claude()
             )
             print("friday > ", end="", flush=True)
             chunks: list[str] = []
@@ -1639,6 +1641,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     three keys are present. ``run()`` also owns ``registry``'s
     lifecycle; this loop only reads it.
     """
+    system_prompt = build_system_prompt(registry)
     print(_VOICE_BANNER)
     # #72 commit 3: voice_loop is the single owner of the state
     # machine. Observers (transcript store, metrics) register at
@@ -1877,7 +1880,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                     # Replaces the ad-hoc #101 CR R2
                     # ``_as_user_first_messages`` strip.
                     assembled_system, assembled_messages = await build_messages(
-                        transcript, buffer, SYSTEM_PROMPT, tool_schemas=registry.spec_for_claude()
+                        transcript, buffer, system_prompt, tool_schemas=registry.spec_for_claude()
                     )
                     _force_barge_in_this_turn = _finish_turn(
                         await _speak_turn(
@@ -2185,9 +2188,9 @@ async def run() -> int:
             text_mode = True
 
     # ADR-0008 Decision 2: one registry per process, closed on every
-    # exit path. Empty until the first tool lands (#123), and an empty
-    # registry sends no ``tools`` field.
-    registry = ToolRegistry([])
+    # exit path. A tool whose settings are missing is left out, and an
+    # empty registry sends no ``tools`` field.
+    registry = ToolRegistry(canvas_tools())
     try:
         # #101: load the buffer ONCE — the same instance flows into
         # whichever loop takes control, including the voice→text

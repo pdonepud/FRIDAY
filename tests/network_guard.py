@@ -1,4 +1,4 @@
-"""Stop tests from reaching Anthropic, Deepgram or ElevenLabs.
+"""Stop tests from reaching Anthropic, Deepgram, ElevenLabs or Canvas.
 
 ``tests/conftest.py`` applies the guard to every test in the pytest
 process. Monkeypatches do not cross into a subprocess, so a child script
@@ -59,8 +59,13 @@ def voice_seams() -> list[tuple[ModuleType, str, str]]:
 def targets() -> list[tuple[ModuleType, str, str]]:
     """Return ``(module, attribute, provider)`` for each seam's way out."""
     import agent.claude
+    import agent.tools.canvas
 
-    return [(agent.claude, "AsyncAnthropic", "Anthropic"), *voice_seams()]
+    return [
+        (agent.claude, "AsyncAnthropic", "Anthropic"),
+        (agent.tools.canvas, "AsyncHTTPTransport", "Canvas"),
+        *voice_seams(),
+    ]
 
 
 def blocker(provider: str, on_attempt: Callable[[str], None]) -> Callable[..., None]:

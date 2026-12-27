@@ -294,7 +294,7 @@ GitHub Actions runs the same `lint` (ruff check + format check) and `test` (pyte
 
 ## Environment variables
 
-FRIDAY's `agent/` package reads three API keys from a local `.env`
+FRIDAY's `agent/` package reads its keys from a local `.env`
 file at the repository root. `.env.example` is the template.
 
 | Env var | Purpose | Signup URL |
@@ -302,6 +302,7 @@ file at the repository root. `.env.example` is the template.
 | `ANTHROPIC_API_KEY` | LLM (Claude via `agent/claude.py`, required for all tiers) | <https://console.anthropic.com/settings/keys> |
 | `DEEPGRAM_API_KEY` | STT (Deepgram Flux via `agent/stt.py`, required for voice mode) | <https://console.deepgram.com/> |
 | `ELEVENLABS_API_KEY` | TTS (ElevenLabs streaming via `agent/tts.py`, required for voice mode) | <https://elevenlabs.io/app/settings/api-keys> |
+| `CANVAS_CALENDAR_FEED_URL` | Canvas deadlines via `agent/tools/canvas.py` (Tier 5, optional) | Canvas → Calendar → "Calendar Feed" |
 
 Setup:
 
@@ -311,6 +312,14 @@ Setup:
    real key from the provider.
 3. Run the agent — text mode (`python -m agent --text`) needs
    `ANTHROPIC_API_KEY`; voice mode (default) needs all three keys.
+
+Tools (Tier 5) are optional. One whose setting is missing or invalid is
+turned off, and a `[tools] ... is disabled` line at startup says why.
+
+- **Canvas** answers "what's due this week?" for today and the next six
+  days (Pacific time). It reads your calendar feed, which has no submission
+  status, so FRIDAY can't tell you what you've already handed in. The feed
+  link is private: anyone who has it can read your calendar.
 
 Voice mode interactions:
 

@@ -291,6 +291,8 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 
 Out of scope for this amendment: changing the commute default by voice (Tier 7 settings store), weather awareness on the route (future tool), and departure reminders (Tier 6 heartbeat).
 
+**2026-12-26 — Canvas reads the calendar feed, not the REST API (#123):** UCSC has turned off personal access tokens, so the Canvas tool fetches the user's private iCalendar feed. `CANVAS_CALENDAR_FEED_URL` replaces `CANVAS_API_TOKEN` and `CANVAS_BASE_URL` wherever this ADR names them. The URL is itself a secret. The feed has no submission status, so every item is reported as unknown. A URL that isn't a Canvas feed link leaves the tool unregistered. `tzdata` becomes a pinned dependency, because Windows has no time zone database of its own. The REST API can replace the feed if UCSC grants a token.
+
 ## Open Questions (Not Blocking)
 
 - **Cross-turn tool opacity.** Decision 8 says the model never sees prior-turn tool scaffolding. If this bites during real use (model repeatedly re-fetches the same information, or asks the user something it just looked up), promote to a design where sanitized scaffolding is stored in the buffer. File a focused follow-up ADR at that point rather than lifting it inline.

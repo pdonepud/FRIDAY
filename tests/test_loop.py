@@ -6041,7 +6041,7 @@ async def test_run_text_empty_registry_request_matches_pre_tier5_shape(
     from agent import claude
     from agent.loop import run
     from agent.models import MODEL
-    from agent.system_prompt import SYSTEM_PROMPT
+    from agent.system_prompt import build_system_prompt
     from tests.test_claude import _aiter, _mk_stream_ctx
 
     _set_text_argv(monkeypatch)
@@ -6055,7 +6055,7 @@ async def test_run_text_empty_registry_request_matches_pre_tier5_shape(
     mock_claude_client.messages.stream.assert_called_once_with(
         model=MODEL,
         max_tokens=claude._MAX_TOKENS,
-        system=SYSTEM_PROMPT,
+        system=build_system_prompt(ToolRegistry([])),
         messages=[{"role": "user", "content": "hi"}],
     )
 
@@ -7577,3 +7577,91 @@ async def test_run_puts_the_sigint_handler_back_when_closing_fails(monkeypatch, 
     with pytest.raises(RuntimeError, match="close failed"):
         await _run_text_until_eof(monkeypatch)
     assert signal.getsignal(signal.SIGINT) is handler
+
+
+# =================================================================
+# #123 — the Canvas tool through both loops
+# =================================================================
+
+_CANVAS_URL = "https://canvas.ucsc.edu/feeds/calendars/user_FAKE.ics"
+
+
+def _script_canvas_turn(monkeypatch, mock_client) -> list[ToolRegistry]:
+    """Real ``run()`` wiring and ``stream_turn``; fake Claude and Canvas.
+
+    Returns the list that receives the registry ``run()`` builds.
+    """
+    import httpx
+    from anthropic.types import ToolUseBlock
+
+    from agent import claude
+    from tests.test_canvas import calendar, event
+    from tests.test_claude import _script_rounds
+
+    # Far-off dates: the result is about wiring, not about the window.
+    feed = calendar(event("assignment-1", "Lab 4 [CSE 30]", "20991231"))
+    monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", _CANVAS_URL)
+    monkeypatch.setattr(
+        "agent.tools.canvas.AsyncHTTPTransport",
+        lambda: httpx.MockTransport(lambda _request: httpx.Response(200, content=feed)),
+    )
+    call = ToolUseBlock(id="toolu_1", name="canvas_due_soon", input={}, type="tool_use")
+    _script_rounds(
+        mock_client,
+        [(["Let me check."], "tool_use", [call]), (["Nothing due."], "end_turn", [])],
+    )
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    built, _closed = _track_registries(monkeypatch)
+    return built
+
+
+def _assert_canvas_turn(mock_client, built) -> None:
+    """Both requests offer the tool; the second carries its result."""
+    from agent.system_prompt import build_system_prompt
+
+    [registry] = built
+    first, second = (c.kwargs for c in mock_client.messages.stream.call_args_list)
+    for request in (first, second):
+        assert [t["name"] for t in request["tools"]] == ["canvas_due_soon"]
+        assert request["system"] == build_system_prompt(registry)
+        assert "Let me check" in request["system"]
+    [block] = second["messages"][-1]["content"]
+    assert block["is_error"] is False
+    assert "Nothing due in this window." in block["content"]
+
+
+async def test_text_turn_with_canvas(monkeypatch, capsys, mock_claude_client):
+    from agent.loop import run
+
+    built = _script_canvas_turn(monkeypatch, mock_claude_client)
+    _set_text_argv(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    buffer = ConversationBuffer()
+    monkeypatch.setattr("agent.loop.load_session", lambda path: buffer)
+    _make_input_script(monkeypatch, ["what's due this week?", EOFError()])
+
+    assert await run() == 0
+    _assert_canvas_turn(mock_claude_client, built)
+    assert [(t.role, t.content) for t in buffer] == [
+        ("user", "what's due this week?"),
+        ("assistant", "Let me check. Nothing due."),
+    ]
+    out = capsys.readouterr().out
+    assert "disabled" not in out
+    assert "user_FAKE" not in out
+
+
+async def test_voice_turn_with_canvas(monkeypatch, capsys, mock_claude_client):
+    # The rig first: it patches ``stream_turn`` too.
+    rig = _VoiceRig(monkeypatch, _PLAIN_TURN)
+    built = _script_canvas_turn(monkeypatch, mock_claude_client)
+
+    await _run_voice_until_done()
+    _assert_canvas_turn(mock_claude_client, built)
+    assert rig.played() == ["Let me check.", "Nothing due."]
+    assert rig.turns() == [
+        ("user", "question 1"),
+        ("assistant", "Let me check. Nothing due."),
+    ]
+    assert "user_FAKE" not in capsys.readouterr().out

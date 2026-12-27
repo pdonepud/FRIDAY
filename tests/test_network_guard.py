@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,9 @@ import pytest
 
 import agent.claude
 import agent.stt
+import agent.tools.canvas
 import agent.tts
+from agent.tools import ToolRegistry
 from tests import network_guard
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -32,12 +35,24 @@ async def _use_elevenlabs():
         pass
 
 
+def _canvas_registry():
+    url = "https://canvas.ucsc.edu/feeds/calendars/user_FAKE.ics"
+    env = {agent.tools.canvas.FEED_URL_ENV: url}
+    return ToolRegistry(agent.tools.canvas.canvas_tools(env), env)
+
+
+async def _use_canvas():
+    [tool] = _canvas_registry()._by_name.values()
+    await tool.run({})
+
+
 @pytest.mark.parametrize(
     ("use", "provider"),
     [
         (_use_anthropic, "Anthropic"),
         (_use_deepgram, "Deepgram"),
         (_use_elevenlabs, "ElevenLabs"),
+        (_use_canvas, "Canvas"),
     ],
 )
 async def test_unmocked_provider_raises_and_is_recorded(
@@ -56,6 +71,22 @@ async def test_attempt_swallowed_by_agent_code_is_still_recorded(network_attempt
     assert await agent.claude.classify_turn_for_memory("I like tea") is None
     assert network_attempts == ["Anthropic"]
     network_attempts.clear()
+
+
+async def test_canvas_attempt_swallowed_by_dispatch_is_still_recorded(network_attempts):
+    """``dispatch`` turns the guard's error into a tool result."""
+    result = await _canvas_registry().dispatch("canvas_due_soon", {})
+    assert result.is_error
+    assert network_attempts == ["Canvas"]
+    network_attempts.clear()
+
+
+def test_env_file_cannot_supply_the_real_feed_url(tmp_path):
+    from dotenv import load_dotenv
+
+    (tmp_path / ".env").write_text("CANVAS_CALENDAR_FEED_URL=https://real.example/x")
+    load_dotenv(tmp_path / ".env")
+    assert os.environ["CANVAS_CALENDAR_FEED_URL"] == ""
 
 
 @pytest.mark.allow_network

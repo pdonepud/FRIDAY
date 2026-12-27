@@ -1,9 +1,19 @@
-"""System prompt for FRIDAY, assembled around AGENT.md's personality section.
+"""System prompt for FRIDAY, built from the active tool registry.
 
-The personality block is quoted verbatim from AGENT.md so the docs and the
-runtime behavior can never drift. If wording needs to change, edit AGENT.md
-first, then update the quoted block here.
+The personality and tool-etiquette blocks are quoted verbatim from AGENT.md
+so the docs and the runtime behavior can never drift. If wording needs to
+change, edit AGENT.md first, then update the quoted block here.
+
+The prompt describes behavior and never names a tool: Claude learns which
+tools exist from the request itself (ADR-0008 Decision 11).
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent.tools import ToolRegistry
 
 USER_NAME: str = "Preetam"
 
@@ -24,15 +34,39 @@ Concrete markers:
 - Never grovels, never over-apologizes, never adds filler\
 """
 
-SYSTEM_PROMPT: str = f"""\
+# Verbatim from AGENT.md § Tool etiquette.
+_TOOL_ETIQUETTE: str = """\
+When FRIDAY needs a tool to answer, a brief acknowledgement feels
+natural before the call lands — "Let me check," "One sec," "Pulling
+that up now" — and nothing at all when the question is fast enough
+that filler would just be in the way. Once the result comes back,
+answer plainly; don't narrate the tool call itself. If the request
+needs something outside the current toolset (sending messages,
+placing trades, deleting files), acknowledge it and say it isn't
+wired up yet.\
+"""
+
+_NO_TOOLS: str = """\
+You have no tools connected in this session. If asked for something
+that needs one, acknowledge the request and say it isn't wired up yet.\
+"""
+
+_BASE: str = f"""\
 You are F.R.I.D.A.Y. — a voice-first personal AI companion for {USER_NAME}.
 
 Personality
 -----------
 {_PERSONALITY}
 
-Tier 1 context: this is a text-only terminal conversation. You do not
-have tools yet. If asked to do things that need tools (check email,
-look up assignments, place trades, fetch live data), acknowledge the
-request and say those aren't wired up yet.
+{USER_NAME} talks to you by voice or in a text terminal.
 """
+
+
+def build_system_prompt(registry: ToolRegistry) -> str:
+    """Return the prompt for a session that has ``registry``'s tools.
+
+    Claims tools only when at least one is registered, so a session whose
+    keys are missing never promises what it can't do.
+    """
+    tools = _TOOL_ETIQUETTE if registry.names() else _NO_TOOLS
+    return f"{_BASE}\nTools\n-----\n{tools}\n"

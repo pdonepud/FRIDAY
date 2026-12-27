@@ -40,6 +40,10 @@ def network_attempts(request, monkeypatch):
     """
     from tests import network_guard
 
+    # The feed URL is a secret. Empty rather than unset: load_dotenv never
+    # replaces a variable that exists, so a developer's .env can't fill it.
+    monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", "")
+
     # A cached client skips the constructor the guard replaces. Reset
     # before the opt-out check: monkeypatch then also undoes whatever an
     # allow_network test caches. (Anthropic: _reset_claude_client_cache.)
