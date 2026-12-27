@@ -632,6 +632,50 @@ async def test_aclose_isolates_per_tool_failures(
     assert any("bad aclose failed" in rec.message for rec in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_aclose_times_out_a_stuck_tool_and_closes_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#143. Only our limit is logged as a timeout, not a tool's own."""
+    monkeypatch.setattr("agent.tools._registry._TOOL_CLOSE_TIMEOUT_S", 0.01)
+    log: list[str] = []
+
+    class _Stuck(_FakeTool):
+        async def aclose(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                log.append("stuck cancelled")
+
+    class _OwnTimeout(_FakeTool):
+        async def aclose(self) -> None:
+            raise TimeoutError("upstream")
+
+    class _Good(_FakeTool):
+        async def aclose(self) -> None:
+            log.append("good closed")
+
+    reg = ToolRegistry(
+        [
+            _Stuck(_spec("stuck"), _default_impl()),
+            _OwnTimeout(_spec("own"), _default_impl()),
+            _Good(_spec("good"), _default_impl()),
+        ],
+        env={},
+    )
+    with caplog.at_level(logging.WARNING, logger="agent.tools"):
+        closing = asyncio.create_task(reg.aclose())
+        done, _ = await asyncio.wait({closing}, timeout=5.0)
+        closing.cancel()
+    assert done, "aclose hung on the stuck tool"
+    assert log == ["stuck cancelled", "good closed"]
+    assert [rec.message for rec in caplog.records] == [
+        "tool stuck aclose failed: timed out after 0.01s",
+        "tool own aclose failed: upstream",
+    ]
+
+
 # ----------------------------------------------- misc shape invariants
 
 

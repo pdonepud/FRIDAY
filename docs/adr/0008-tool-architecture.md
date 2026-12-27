@@ -270,6 +270,7 @@ Issue 3 (seam) depends on issue 2 (registry types) — the seam constructs `Tool
 - **Tools that swallow a cancel.** `stream_turn` re-raises `CancelledError` when a cancel landed during `dispatch`, even if the tool turned it into a result or an ordinary error. Otherwise the next round would start for a turn nobody is waiting for. A dispatch timeout is not a cancel.
 - **Joined text.** Rounds are stored as one assistant turn, with a single space between them when neither side has whitespace. The space is stored, not spoken.
 - **No reply.** Voice prints `[no reply]` and drops the turn only when nothing was audible in the whole turn. A silent last round after a spoken one keeps the text.
+- **Closing tools (#143).** `registry.aclose()` gives each tool 3 s, then cancels its close, logs a timeout and moves on to the next tool.
 
 **Tuning constants (all `TODO(#NN-tuning)`):**
 

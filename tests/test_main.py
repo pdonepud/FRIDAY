@@ -1,32 +1,42 @@
-"""Tests for the ``python -m agent`` entry point (#137)."""
+"""Tests for the ``python -m agent`` entry point (#137, #143)."""
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import gc
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from agent.sigint import hold_sigint
 from tests.network_guard import DEAD_URL
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Turn 1 completes. SIGINT stops turn 2 mid-reply. A second SIGINT
-# arrives once the loop is idle again. No sleeps: each step waits on the
+# The child plays a plan: per turn, where Ctrl+C lands ("recording",
+# "transcribed", just before the transcript is returned, "reply", or
+# None for a turn that completes), then one press at idle if
+# the session is still running. No sleeps: each step waits on the
 # per-turn PTT drain, the last thing a turn does before the idle wait.
 _CHILD = textwrap.dedent(
     """
     import asyncio
+    import json
     import runpy
     import signal
     import sys
     from pathlib import Path
 
     repo_root, data_dir = sys.argv[1], Path(sys.argv[2])
+    plan = json.loads(sys.argv[3])
     sys.path.insert(0, repo_root)
 
     # A missed mock must kill this child, not reach the network.
@@ -69,8 +79,16 @@ _CHILD = textwrap.dedent(
     async def _never(*_args, **_kwargs):
         await asyncio.Event().wait()
 
+    def _press():
+        print("<press>")
+        signal.raise_signal(signal.SIGINT)
+
     def _sigint():
-        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+        asyncio.get_running_loop().call_soon(_press)
+
+    async def _a_few_steps():
+        for _ in range(5):
+            await asyncio.sleep(0)
 
     turn_ended = asyncio.Event()
     real_drain = agent.loop._drain_ptt_queue
@@ -81,28 +99,42 @@ _CHILD = textwrap.dedent(
         return result
 
     async def _events():
-        for _ in range(2):
+        for stop in plan["turns"]:
             yield agent.ptt.PTTEvent.PRESSED
-            yield agent.ptt.PTTEvent.RELEASED
+            if stop != "recording":
+                yield agent.ptt.PTTEvent.RELEASED
             await turn_ended.wait()
             turn_ended.clear()
+            if stop == "recording":
+                # The key was still down when the turn was stopped.
+                yield agent.ptt.PTTEvent.RELEASED
         _sigint()
         await _never()
 
-    transcripts = iter(["first question", "second question"])
+    turn = 0
 
-    async def _transcribe(_chunks, _release):
-        return next(transcripts)
-
-    replies = 0
-
-    async def _stream_turn(_messages, _system, _registry):
-        global replies
-        replies += 1
-        if replies == 2:
+    async def _transcribe(_chunks, release):
+        global turn
+        turn += 1
+        if plan["turns"][turn - 1] == "transcribed":
+            await release.wait()
+            await _a_few_steps()
+            _press()  # we are running, so the cancel is left pending
+        if plan["turns"][turn - 1] == "recording":
             _sigint()
             await _never()
-        yield TextDelta("First answer.")
+        return f"question {turn}"
+
+    async def _stream_turn(_messages, _system, _registry):
+        if plan["turns"][turn - 1] == "reply":
+            _sigint()
+            try:
+                await _never()
+            finally:
+                if plan.get("press_in_teardown") and turn == len(plan["turns"]):
+                    _sigint()
+                    await _a_few_steps()
+        yield TextDelta(f"Answer {turn}.")
         yield TurnEnd("end_turn")
 
     async def _synthesize(text_chunks):
@@ -112,6 +144,9 @@ _CHILD = textwrap.dedent(
     real_aclose = agent.loop.ToolRegistry.aclose
 
     async def _aclose(self):
+        for _ in range(plan.get("presses_in_close", 0)):
+            _sigint()
+            await _a_few_steps()
         await real_aclose(self)
         print("<registry closed>")
 
@@ -137,13 +172,50 @@ _CHILD = textwrap.dedent(
 )
 
 
-def test_second_ctrl_c_exits_130_without_traceback(tmp_path):
-    """The real ``__main__`` exits cleanly, with all shutdown work done.
+_STOP = ["<press>", "[stopped]"]
+_EXIT = ["<press>", "[goodbye]"]
+_CLOSED = ["<registry closed>"]
 
-    The child raises SIGINT on itself. That runs Python's real handler on
-    Windows and Linux alike, whereas ``CTRL_C_EVENT`` goes to the whole
-    console group and could interrupt pytest.
-    """
+
+# id: (plan, expected markers in order, turns saved)
+_SCENARIOS = {
+    "idle": ({"turns": [None, "reply"]}, [*_STOP, *_EXIT, *_CLOSED], [1]),
+    # The first press stops a recording and the next turn works.
+    "recording-then-a-full-turn": (
+        {"turns": ["recording", None]},
+        [*_STOP, *_EXIT, *_CLOSED],
+        [2],
+    ),
+    "transcribed-then-a-full-turn": (
+        {"turns": ["transcribed", None]},
+        [*_STOP, *_EXIT, *_CLOSED],
+        [2],
+    ),
+    "recording": (
+        {"turns": [None, "recording", "recording"]},
+        [*_STOP, *_EXIT, *_CLOSED],
+        [1],
+    ),
+    "reply": ({"turns": [None, "reply", "reply"]}, [*_STOP, *_EXIT, *_CLOSED], [1]),
+    "close-after-one-press": (
+        {"turns": [None], "presses_in_close": 2},
+        [*_EXIT, "<press>", "<press>", *_CLOSED],
+        [1],
+    ),
+    "close-after-two-presses": (
+        {"turns": [None, "reply"], "presses_in_close": 2},
+        [*_STOP, *_EXIT, "<press>", "<press>", *_CLOSED],
+        [1],
+    ),
+    "voice-teardown": (
+        {"turns": [None, "reply", "reply"], "press_in_teardown": True},
+        [*_STOP, "<press>", "<press>", "[goodbye]", *_CLOSED],
+        [1],
+    ),
+}
+
+
+def _run_child(plan, data_dir):
     env = {
         **os.environ,
         "ANTHROPIC_BASE_URL": DEAD_URL,
@@ -151,28 +223,61 @@ def test_second_ctrl_c_exits_130_without_traceback(tmp_path):
         "DEEPGRAM_API_KEY": "test-key",
         "ELEVENLABS_API_KEY": "test-key",
     }
-    # subprocess.run kills the child if the timeout expires. Nearly all of
-    # the child's time is SDK imports, which are slow on a cold machine.
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", _CHILD, str(_REPO_ROOT), str(tmp_path)],
+    # subprocess.run kills the child if the timeout expires.
+    return subprocess.run(
+        [sys.executable, "-I", "-c", _CHILD, str(_REPO_ROOT), str(data_dir), json.dumps(plan)],
         capture_output=True,
         encoding="utf-8",
         env=env,
-        timeout=60,
+        timeout=100,
         check=False,
     )
+
+
+@pytest.fixture(scope="module")
+def children(tmp_path_factory):
+    """Every scenario's child, started together: ``{id: (future, dir)}``.
+
+    Nearly all of a child's time is SDK imports, which take many seconds
+    on a cold machine, so running them one by one is slow.
+    """
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        started = {}
+        for name, (plan, _expected, _saved) in _SCENARIOS.items():
+            data_dir = tmp_path_factory.mktemp(name)
+            started[name] = (pool.submit(_run_child, plan, data_dir), data_dir)
+        yield started
+
+
+@pytest.mark.parametrize("scenario", _SCENARIOS)
+def test_ctrl_c_ends_the_session_cleanly(children, scenario):
+    """The real ``__main__`` exits cleanly, with all shutdown work done.
+
+    The child raises SIGINT on itself. That runs Python's real handler on
+    Windows and Linux alike, whereas ``CTRL_C_EVENT`` goes to the whole
+    console group and could interrupt pytest.
+
+    These also guard what ``_shutting_down`` relies on: the runner marks
+    the PTT pump as cancelled before ``voice_loop`` resumes.
+    """
+    _plan, expected, saved_turns = _SCENARIOS[scenario]
+    child, data_dir = children[scenario]
+    result = child.result()
     detail = f"stdout={result.stdout!r} stderr={result.stderr!r}"
 
     assert "Traceback" not in result.stderr, detail
     assert "KeyboardInterrupt" not in result.stderr, detail
     assert result.returncode == 130, detail
 
-    markers = ("[stopped]", "[goodbye]", "<registry closed>")
-    assert [line for line in result.stdout.splitlines() if line in markers] == list(markers), detail
+    markers = {"<press>", "[stopped]", "[goodbye]", "<registry closed>"}
+    assert [line for line in result.stdout.splitlines() if line in markers] == expected, detail
+    assert "[ptt]" not in result.stdout, detail
 
-    # Turn 1 was saved; the stopped turn 2 was dropped.
-    session = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
-    assert [t["content"] for t in session["turns"]] == ["first question", "First answer."]
+    # Completed turns were saved; stopped ones were dropped.
+    session = json.loads((data_dir / "session.json").read_text(encoding="utf-8"))
+    assert [t["content"] for t in session["turns"]] == [
+        text for n in saved_turns for text in (f"question {n}", f"Answer {n}.")
+    ]
 
 
 @pytest.mark.parametrize("code", [0, 1, 2])
@@ -185,3 +290,162 @@ def test_main_returns_run_exit_code(monkeypatch, code):
 
     monkeypatch.setattr(agent_main, "run", _run)
     assert agent_main.main() == code
+
+
+@pytest.fixture
+def default_sigint():
+    """Python's own SIGINT handler, whatever ran before; restored after."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield signal.default_int_handler
+    signal.signal(signal.SIGINT, before)
+
+
+def _run_pressing_ctrl_c(log):
+    """A ``run()`` that is interrupted twice, then once in its cleanup."""
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        try:
+            for _ in range(2):
+                loop.call_soon(signal.raise_signal, signal.SIGINT)
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    asyncio.current_task().uncancel()
+        finally:
+            loop.call_soon(signal.raise_signal, signal.SIGINT)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("cleaned up")
+
+    return _run
+
+
+def test_main_holds_ctrl_c_only_while_the_runner_closes(monkeypatch, default_sigint):
+    """The press during cleanup is held; one right after ``main`` is not."""
+    import agent.__main__ as agent_main
+
+    log: list[str] = []
+    monkeypatch.setattr(agent_main, "run", _run_pressing_ctrl_c(log))
+
+    assert agent_main.main() == 130
+    assert log == ["cleaned up"]
+    assert signal.getsignal(signal.SIGINT) is default_sigint
+    with pytest.raises(KeyboardInterrupt):
+        signal.raise_signal(signal.SIGINT)
+
+
+def _return_then_press_in_teardown(code, log):
+    """A ``run()`` that returns ``code`` and leaves a task behind, whose
+    cleanup is interrupted while the runner closes."""
+
+    async def _leftover():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("cleaned up")
+
+    async def _run():
+        log.append(asyncio.create_task(_leftover()))
+        await asyncio.sleep(0)  # let it start
+        log.clear()
+        return code
+
+    return _run
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_ctrl_c_in_teardown_after_a_normal_return(monkeypatch, default_sigint, code):
+    """The teardown completes and ``run()``'s exit code stands."""
+    import agent.__main__ as agent_main
+
+    log: list = []
+    monkeypatch.setattr(agent_main, "run", _return_then_press_in_teardown(code, log))
+
+    assert agent_main.main() == code
+    assert log == ["cleaned up"]
+    assert signal.getsignal(signal.SIGINT) is default_sigint
+
+
+def test_exit_code_stands_when_a_press_outlasts_the_hold(monkeypatch, default_sigint):
+    """Past the ceiling the teardown is cut short, but ``run()`` had
+    already returned, so this is still not a session ended by Ctrl+C."""
+    import agent.__main__ as agent_main
+
+    log: list = []
+    monkeypatch.setattr(agent_main, "run", _return_then_press_in_teardown(2, log))
+    monkeypatch.setattr(
+        agent_main, "hold_sigint", functools.partial(agent_main.hold_sigint, ceiling_s=0)
+    )
+
+    assert agent_main.main() == 2
+    gc.collect()  # as in the test below
+    assert log == []
+
+
+def test_a_hold_ending_during_the_teardown_leaves_it_protected(monkeypatch, default_sigint):
+    """On a second Ctrl+C, ``run()``'s hold starts and ends inside
+    ``main()``'s. Cleanup after it must still be held."""
+    import agent.__main__ as agent_main
+
+    log: list[str] = []
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        try:
+            loop.call_soon(signal.default_int_handler, signal.SIGINT, None)
+            await asyncio.Event().wait()
+        finally:
+            with hold_sigint():  # as run() does for registry.aclose()
+                await asyncio.sleep(0)
+            loop.call_soon(signal.raise_signal, signal.SIGINT)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("cleaned up")
+
+    monkeypatch.setattr(agent_main, "run", _run)
+
+    assert agent_main.main() == 130
+    gc.collect()
+    assert log == ["cleaned up"]
+    assert signal.getsignal(signal.SIGINT) is default_sigint
+
+
+def test_main_puts_the_handler_back_when_closing_fails(monkeypatch, default_sigint):
+    import agent.__main__ as agent_main
+
+    real_close = asyncio.Runner.close
+
+    def _close(self):
+        was_open = self._state is not asyncio.runners._State.CLOSED
+        real_close(self)
+        if was_open:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(asyncio.Runner, "close", _close)
+    monkeypatch.setattr(agent_main, "run", _run_pressing_ctrl_c([]))
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        agent_main.main()
+    assert signal.getsignal(signal.SIGINT) is default_sigint
+
+
+def test_main_exits_130_when_a_press_outlasts_the_hold(monkeypatch, default_sigint):
+    """Past the ceiling, Ctrl+C abandons a cleanup that is stuck."""
+    import agent.__main__ as agent_main
+
+    log: list[str] = []
+    monkeypatch.setattr(agent_main, "run", _run_pressing_ctrl_c(log))
+    monkeypatch.setattr(
+        agent_main, "hold_sigint", functools.partial(agent_main.hold_sigint, ceiling_s=0)
+    )
+
+    assert agent_main.main() == 130
+    # Collect the abandoned task now, so asyncio's complaint about it is
+    # captured here and not printed after the run.
+    gc.collect()
+    assert log == []
+    assert signal.getsignal(signal.SIGINT) is default_sigint

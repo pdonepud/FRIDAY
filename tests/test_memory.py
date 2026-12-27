@@ -1495,3 +1495,30 @@ def test_process_turn_for_memory_subprocess_integration(tmp_path):
     assert content == "FRIDAY uses SQLite for long-term memory"
     assert '"source": "explicit_cue"' in metadata_json
     assert '"cue_type": "remember_that"' in metadata_json
+
+
+# --- #143: Ctrl+C during a write ---------------------------------------
+
+
+@pytest.mark.parametrize(("step", "stored"), [("execute", 0), ("commit", 1)])
+async def test_cancelled_write_is_stored_only_once_commit_is_queued(
+    tmp_path, monkeypatch, step, stored
+):
+    """aiosqlite's thread still runs a call whose awaiter was cancelled.
+
+    So a memory can outlive the turn ``voice_loop`` drops on Ctrl+C.
+    """
+    db_path = tmp_path / "memory.db"
+    await bootstrap_db(db_path)
+    real = getattr(aiosqlite.Connection, step)
+
+    def _cancel_then_call(self, *args):
+        asyncio.current_task().cancel()
+        return real(self, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(aiosqlite.Connection, step, _cancel_then_call)
+        write = asyncio.create_task(add_memory(db_path, "fact", "likes tea"))
+        await asyncio.wait({write}, timeout=5.0)
+    assert write.cancelled()
+    assert len(await list_memories(db_path)) == stored

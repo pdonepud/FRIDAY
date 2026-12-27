@@ -92,6 +92,9 @@ _log = logging.getLogger("agent.tools")
 #: Per-tool result cap in tokens. ADR-0008 Decision 4. TODO(#120-tuning).
 _TOOL_RESULT_CAP_TOKENS: Final[int] = 2000
 
+#: Longest a tool's ``aclose`` may take during shutdown.
+_TOOL_CLOSE_TIMEOUT_S: Final[float] = 3.0
+
 #: Sentinel appended when a result is truncated to fit the cap.
 _TRUNCATION_MARKER: Final[str] = "\n\n[truncated]"
 
@@ -391,17 +394,25 @@ class ToolRegistry:
         and the loop continues — one tool's bad close must not block
         another's. :class:`asyncio.CancelledError` during close
         propagates (same rule as :meth:`dispatch`).
+
+        Each tool gets :data:`_TOOL_CLOSE_TIMEOUT_S`, after which its
+        close is cancelled. The limit is per tool so that a stuck one
+        cannot use up the others' time. It cannot stop a close that
+        swallows the cancel or blocks the event loop.
         """
         for name, tool in self._by_name.items():
             close = getattr(tool, "aclose", None)
             if close is None:
                 continue
+            cm = asyncio.timeout(_TOOL_CLOSE_TIMEOUT_S)
             try:
-                await close()
+                async with cm:
+                    await close()
             # One tool's bad close must not block another's — swallow
             # and log so every remaining aclose still runs.
             except Exception as exc:
-                _log.warning("tool %s aclose failed: %s", name, exc)
+                reason = f"timed out after {_TOOL_CLOSE_TIMEOUT_S:g}s" if cm.expired() else exc
+                _log.warning("tool %s aclose failed: %s", name, reason)
 
 
 def _first_missing_env(
