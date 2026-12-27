@@ -56,8 +56,9 @@ wired up yet.
 
 Ordered by how central they are to daily use:
 
-1. **Canvas assignment lookup** — "What's due this week?" pulls from
-   the UCSC Canvas API and reports back. First tool built.
+1. **Canvas assignment lookup** — "What's due this week?" reads my
+   private UCSC Canvas calendar feed and reports back. The feed has no
+   submission status. First tool built.
 2. **Stock research** — "What's happening with NVDA today?" pulls
    current quote, recent news, basic context. Reuses existing
    `modules/stocks.py` and `modules/news.py`. Read-only — no trade

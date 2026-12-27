@@ -39,7 +39,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
@@ -75,12 +75,17 @@ _MAX_COURSE_CHARS: Final[int] = 40
 
 #: The whole URL, so a login, port, query or stray character is refused
 #: too. The dot before ``instructure.com`` keeps ``evilinstructure.com`` out.
+#: ASCII, or IGNORECASE would let ``ſ`` stand for ``s``; httpx escapes that,
+#: and the logged path would no longer match ``_FEED_PATH``.
 _FEED_URL = re.compile(
     r"https://(?P<host>canvas\.ucsc\.edu|(?:[a-z0-9-]+\.)*instructure\.com)"
     r"/feeds/calendars/[a-z0-9_-]+\.ics",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
-_FEED_PATH = re.compile(r"/feeds/calendars/[^\s\"']+")
+#: Must match every spelling ``_FEED_URL`` accepts, hence IGNORECASE.
+_FEED_PATH = re.compile(r"/feeds/calendars/[^\s\"']+", re.IGNORECASE)
+
+_LAST: Final[datetime] = datetime.max.replace(tzinfo=UTC)
 
 _FOLD = re.compile(rb"\r?\n[ \t]")
 _PROPERTY = re.compile(r'([\w-]+)((?:;[^:;="]+=(?:"[^"]*"|[^":;]*))*):(.*)', re.DOTALL)
@@ -150,8 +155,8 @@ def _parse_feed(body: bytes, host: str) -> _Feed | None:
     """Parse the assignments out of ``body``; ``None`` if it isn't a calendar.
 
     Covers what Canvas writes, not all of RFC 5545. An entry with no
-    ``END:VEVENT`` (a feed that was cut) is dropped. Works on bytes until
-    lines are unfolded, because a fold may split a UTF-8 character.
+    ``END:VEVENT`` is dropped and counted as unreadable. Works on bytes
+    until lines are unfolded, because a fold may split a UTF-8 character.
     """
     lines = _FOLD.sub(b"", body.removeprefix(b"\xef\xbb\xbf")).splitlines()
     if not lines or lines[0].strip().upper() != b"BEGIN:VCALENDAR":
@@ -165,6 +170,7 @@ def _parse_feed(body: bytes, host: str) -> _Feed | None:
     for line in lines:
         marker = line.strip().upper()
         if marker == b"BEGIN:VEVENT":
+            unreadable += entry is not None  # the last one never ended
             entry, nested = {}, 0
         elif marker == b"END:VCALENDAR":
             ended = True
@@ -194,6 +200,7 @@ def _parse_feed(body: bytes, host: str) -> _Feed | None:
             if match:
                 name, params, value = match.groups()
                 entry[name.upper()] = (params.upper(), value)
+    unreadable += entry is not None
     return _Feed(tuple(items), entries, unreadable, unrecognised, repeating, ended)
 
 
@@ -261,12 +268,21 @@ def _clock(at: datetime) -> str:
     return f"{at.hour % 12 or 12}:{at.minute:02d} {'AM' if at.hour < 12 else 'PM'} {at:%Z}"
 
 
+def _instant(at: datetime) -> datetime:
+    """Convert to UTC for comparing.
+
+    Two datetimes in the same zone compare by wall clock, which is wrong
+    in the hour that repeats when the clocks go back.
+    """
+    return at.astimezone(UTC)
+
+
 def _render_item(item: DueItem, now: datetime) -> str:
     if not isinstance(item.due, datetime):
-        due = f"{_day(item.due)}, by end of day (no time in feed)"
+        due = f"{_day(item.due)} — date only (Canvas sends this for 11:59 PM deadlines)"
     else:
         due = f"{_day(item.due)}, {_clock(item.due)}"
-        if item.due <= now:
+        if _instant(item.due) <= _instant(now):
             due += " (already past)"
     course = "course unknown"
     if item.course is not None:
@@ -320,9 +336,10 @@ def _render(report: DueReport) -> str:
         lines.pop()
 
 
-def _sort_key(item: DueItem) -> tuple[date, time, str]:
-    at = item.due.time() if isinstance(item.due, datetime) else time.max
-    return item.due_date, at, item.title
+def _sort_key(item: DueItem) -> tuple[date, datetime, str]:
+    """By day, then by instant. Items with no time come last in their day."""
+    timed = isinstance(item.due, datetime)
+    return item.due_date, (_instant(item.due) if timed else _LAST), item.title
 
 
 # --- the tool -----------------------------------------------------------
