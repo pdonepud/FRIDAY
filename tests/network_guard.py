@@ -1,4 +1,4 @@
-"""Stop tests from reaching Anthropic, Deepgram, ElevenLabs or Canvas.
+"""Stop tests from reaching Anthropic, Deepgram, ElevenLabs, Canvas or Yahoo.
 
 ``tests/conftest.py`` applies the guard to every test in the pytest
 process. Monkeypatches do not cross into a subprocess, so a child script
@@ -56,14 +56,22 @@ def voice_seams() -> list[tuple[ModuleType, str, str]]:
     return seams
 
 
-def targets() -> list[tuple[ModuleType, str, str]]:
-    """Return ``(module, attribute, provider)`` for each seam's way out."""
+def targets() -> list[tuple[ModuleType | type, str, str]]:
+    """Return ``(owner, attribute, provider)`` for each seam's way out.
+
+    Yahoo is blocked in ``curl_cffi``, not in ``agent.tools.stocks``: every
+    request yfinance makes ends up in ``Session.request``, including one
+    made with a session of its own.
+    """
+    import curl_cffi.requests
+
     import agent.claude
     import agent.tools.canvas
 
     return [
         (agent.claude, "AsyncAnthropic", "Anthropic"),
         (agent.tools.canvas, "AsyncHTTPTransport", "Canvas"),
+        (curl_cffi.requests.Session, "request", "Yahoo"),
         *voice_seams(),
     ]
 

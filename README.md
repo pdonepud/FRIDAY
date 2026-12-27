@@ -303,6 +303,7 @@ file at the repository root. `.env.example` is the template.
 | `DEEPGRAM_API_KEY` | STT (Deepgram Flux via `agent/stt.py`, required for voice mode) | <https://console.deepgram.com/> |
 | `ELEVENLABS_API_KEY` | TTS (ElevenLabs streaming via `agent/tts.py`, required for voice mode) | <https://elevenlabs.io/app/settings/api-keys> |
 | `CANVAS_CALENDAR_FEED_URL` | Canvas deadlines via `agent/tools/canvas.py` (Tier 5, optional) | Canvas → Calendar → "Calendar Feed" |
+| `FRIDAY_STOCKS_ENABLED` | Stock prices and headlines via `agent/tools/stocks.py` (Tier 5, optional) | None: set it to `1` |
 
 Setup:
 
@@ -320,6 +321,10 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   days (Pacific time). It reads your calendar feed, which has no submission
   status, so FRIDAY can't tell you what you've already handed in. The feed
   link is private: anyone who has it can read your calendar.
+- **Stocks** answers "what's happening with NVDA today?" with a price, the
+  time it is from and recent headlines, from Yahoo Finance. It can't trade
+  or see any account, and it doesn't give advice. Its library loads in the
+  background, so it may not be ready for the first few seconds.
 
 Voice mode interactions:
 

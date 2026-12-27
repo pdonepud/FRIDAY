@@ -293,6 +293,13 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 
 **2026-12-26 — Canvas reads the calendar feed, not the REST API (#123):** UCSC has turned off personal access tokens, so the Canvas tool fetches the user's private iCalendar feed. `CANVAS_CALENDAR_FEED_URL` replaces `CANVAS_API_TOKEN` and `CANVAS_BASE_URL` wherever this ADR names them. The URL is itself a secret. The feed has no submission status, so every item is reported as unknown. A URL that isn't a Canvas feed link leaves the tool unregistered. `tzdata` becomes a pinned dependency, because Windows has no time zone database of its own. The REST API can replace the feed if UCSC grants a token.
 
+**2026-12-27 — Stock tool switch and bounded workers (#124):** four points in Decisions 7, 10 and 12 are updated.
+
+- **Switch.** yfinance needs no key, so there was nothing for Decision 10's check to look at. `FRIDAY_STOCKS_ENABLED` turns the tool on with `1`, `true`, `yes` or `on`. Unset or empty means off, and any other value leaves the tool unregistered and says so. yfinance is imported only when the switch is on, on a background thread, because it takes seconds to load.
+- **HTTP library.** yfinance now uses `curl_cffi`, not `requests`. `curl_cffi` is pinned because the tool imports it directly.
+- **Background work is bounded.** Decision 7 assumed a cancelled worker's requests could not be limited in total. yfinance accepts a session, and a `curl_cffi` `Session` subclass sees every request, including cookies, retries and news pages. It limits each request to 4 s and all of them to 8 s, and refuses new ones once the caller has gone. The import, yfinance's SQLite cache, parsing and a DNS lookup inside libcurl are still not bounded. The permit rule is unchanged.
+- **Pinned internal.** The quote uses `yfinance.data.YfData`, which is not a public export, so `yfinance==1.9.0` is pinned and a test fails if an upgrade moves it.
+
 ## Open Questions (Not Blocking)
 
 - **Cross-turn tool opacity.** Decision 8 says the model never sees prior-turn tool scaffolding. If this bites during real use (model repeatedly re-fetches the same information, or asks the user something it just looked up), promote to a design where sanitized scaffolding is stored in the buffer. File a focused follow-up ADR at that point rather than lifting it inline.
