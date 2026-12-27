@@ -39,7 +39,8 @@ also waits for a running worker at exit, usually no longer than one
 request.
 
 One lookup runs at a time. The permit is released when the worker ends,
-not when the caller stops waiting (ADR-0008 Decision 7).
+not when the caller stops waiting (ADR-0008 Decision 7). See
+:class:`StockQuote` for the one exception.
 
 yfinance's caches are set for the whole process, which is safe because
 nothing else here uses yfinance.
@@ -89,6 +90,9 @@ _STEP_TIMEOUT_S: Final[float] = 4.0
 _NETWORK_BUDGET_S: Final[float] = 8.0
 _CALL_DEADLINE_S: Final[float] = 10.0
 _TOOL_TIMEOUT_S: Final[float] = 12.0
+#: With less time left than this, a request is not sent. libcurl counts in
+#: whole milliseconds and reads 0 as "no limit".
+_MIN_STEP_S: Final[float] = 0.05
 #: Leaves the worker time to hand over what it has.
 _HANDOVER_S: Final[float] = 0.5
 #: Under the registry's 3 s limit per tool.
@@ -189,7 +193,7 @@ class _Budget:
         may try its next request, which is refused as well.
         """
         left = self._ends - time.monotonic()
-        if self._stop.is_set() or left <= 0:
+        if self._stop.is_set() or left < _MIN_STEP_S:
             raise TimeoutError("lookup budget spent")
         return min(_STEP_TIMEOUT_S, left)
 
@@ -199,13 +203,12 @@ def _bounded_session(base: type) -> Any:
 
     class _Bounded(base):
         budget = _Budget(0)
-        last_status = 0
+        last_response: Any = None
 
         def request(self, method: str, url: str, **kwargs: Any) -> Any:
             kwargs["timeout"] = self.budget.step()
-            response = super().request(method, url, **kwargs)
-            self.last_status = response.status_code
-            return response
+            self.last_response = super().request(method, url, **kwargs)
+            return self.last_response
 
     return _Bounded(impersonate="chrome")
 
@@ -231,6 +234,9 @@ class _Yahoo:
         self._loaded = threading.Event()
         self._yf: Any = None
         self._session: Any = None
+        self._lock = threading.Lock()  # guards the two flags
+        self._fetching = False
+        self._close_requested = False
 
     def preload(self) -> threading.Thread:
         """Start loading yfinance without holding up the caller.
@@ -250,8 +256,6 @@ class _Yahoo:
             logging.getLogger("yfinance").setLevel(logging.CRITICAL + 1)
             # Despite the name this moves the cookie and ISIN caches too.
             yfinance.set_tz_cache_location(str(get_data_dir() / "yfinance"))
-            # Otherwise an unreadable news reply comes back as "no news".
-            yfinance.config.debug.hide_exceptions = False
             self._session = _bounded_session(Session)
             self._yf = yfinance
         except Exception as exc:
@@ -260,6 +264,19 @@ class _Yahoo:
             self._loaded.set()
 
     def fetch(self, symbol: str, budget: _Budget) -> RawLookup:
+        """Look ``symbol`` up, then close the session if asked to meanwhile."""
+        with self._lock:
+            self._fetching = True
+        try:
+            return self._fetch(symbol, budget)
+        finally:
+            with self._lock:
+                self._fetching = False
+                close = self._close_requested
+            if close:
+                self._close_session()
+
+    def _fetch(self, symbol: str, budget: _Budget) -> RawLookup:
         """Read the quote, then the news. Losing the news is not fatal."""
         while not self._loaded.wait(0.1):
             try:
@@ -300,8 +317,14 @@ class _Yahoo:
     def _news(self, symbol: str) -> list[Any]:
         ticker = self._yf.Ticker(symbol, session=self._session)
         news = ticker.get_news(count=_NEWS_FETCH)
-        # yfinance doesn't check the status of a news reply.
-        if self._session.last_status >= 400 or not isinstance(news, list):
+        # yfinance doesn't check the status of a news reply, and it turns an
+        # error sent with status 200 into an empty list (base.py:748). Only
+        # an empty list of edges means there is no news. Edges that gave no
+        # articles are ones Yahoo couldn't serve.
+        reply = self._session.last_response
+        if reply.status_code >= 400:
+            raise ValueError("news was not served")
+        if not news and reply.json()["data"]["lightyearList"]["main"]["edges"] != []:
             raise ValueError("news was not served")
         return news
 
@@ -323,6 +346,14 @@ class _Yahoo:
         return _Unusable(f"{_SERVICE} sent a reply that couldn't be read.")
 
     def close(self) -> None:
+        """Close the session now, or when the running fetch ends."""
+        with self._lock:
+            self._close_requested = True
+            if self._fetching:
+                return
+        self._close_session()
+
+    def _close_session(self) -> None:
         if self._session is not None:
             self._session.close()
 
@@ -631,8 +662,15 @@ class StockQuote:
     """Looks up one ticker's price and recent headlines.
 
     ``aclose`` stops the worker's next request, waits up to 2.5 s for the
-    worker and then closes the session. If the worker is still busy the
-    session is left to it; nothing is lost, because the tool only reads.
+    worker and then asks for the session to be closed. If the worker is
+    still busy, it closes the session itself when its lookup ends.
+
+    The permit is released when the task wrapping the worker thread ends.
+    A caller's cancel or timeout can't reach that task (``shield``), so for
+    those the permit is held until the thread is done. Cancelling every
+    task on the loop does reach it, and the thread may still be running.
+    Only a tool then reused on a new loop could overlap two workers, and
+    FRIDAY never reuses the registry after shutdown.
     """
 
     spec = ToolSpec(
@@ -718,9 +756,7 @@ class StockQuote:
         if self._budget is not None:
             self._budget.stop()
         if self._worker is not None:
-            _done, busy = await asyncio.wait({self._worker}, timeout=_CLOSE_WAIT_S)
-            if busy:
-                return
+            await asyncio.wait({self._worker}, timeout=_CLOSE_WAIT_S)
         self._source.close()
 
 

@@ -482,9 +482,44 @@ async def test_aclose_gives_up_on_a_stuck_worker(monkeypatch, blocking, caplog):
     await registry.aclose()
     with pytest.raises(TimeoutError):
         blocking.budgets[0].step()
-    assert blocking.closed == 0  # the worker still has the session
+    assert blocking.closed == 1  # asked for; the source waits for its fetch
     assert not caplog.records
     await cancel(call)
+
+
+async def test_busy_worker_closes_the_session_when_it_ends(monkeypatch):
+    """The real source around a fake session, so no yfinance."""
+    monkeypatch.setattr(stocks, "_CLOSE_WAIT_S", 0.1)
+    release, fetching, closed = threading.Event(), threading.Event(), []
+
+    def _quotes(symbol):
+        fetching.set()
+        assert release.wait(20), "never released"
+        return []
+
+    source = stocks._Yahoo()
+    source._yf = object()
+    source._session = SimpleNamespace(close=lambda: closed.append(release.is_set()))
+    source._loaded.set()
+    monkeypatch.setattr(source, "_quotes", _quotes)
+    registry = make_registry(source)
+    call = asyncio.create_task(registry.dispatch("stock_quote", {"symbol": "NVDA"}))
+    try:
+        await until(fetching.is_set)
+        await registry.aclose()
+        assert closed == []  # still in use
+    finally:
+        release.set()
+    await asyncio.wait_for(call, 5)
+    assert closed == [True]
+
+
+def test_idle_session_is_closed_at_once():
+    closed = []
+    source = stocks._Yahoo()
+    source._session = SimpleNamespace(close=lambda: closed.append(True))
+    source.close()
+    assert closed == [True]
 
 
 async def test_aclose_before_first_use():
@@ -667,7 +702,6 @@ def test_yfinance_internals_exist():
     assert "session" in inspect.signature(yfinance.Ticker.__init__).parameters
     assert "count" in inspect.signature(yfinance.Ticker.get_news).parameters
     assert callable(yfinance.set_tz_cache_location)
-    assert yfinance.config.debug.hide_exceptions is not None
     pins = Path(stocks.__file__).parents[1].joinpath("requirements.txt").read_text().split()
     assert f"yfinance=={yfinance.__version__}" in pins
 
@@ -724,13 +758,47 @@ async def test_yfinance_keeps_its_warnings_off_the_terminal(yahoo, caplog):
     assert [r for r in caplog.records if r.name.startswith("yfinance")] == []
 
 
-@pytest.mark.parametrize("reply", [(500, {}), (200, "<html>"), (429, "Too Many Requests")])
+_ERRORS = [{"message": "Internal error", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]
+_BAD_ASSET = {"node": {"asset": {"__typename": "AssetError"}}}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (500, {}),
+        (401, {"errors": _ERRORS}),
+        (429, "Too Many Requests"),
+        (503, Web.page(None)),
+        (200, "<html>"),
+        # yfinance itself returns [] for all of these.
+        (200, {"errors": _ERRORS}),
+        (200, {"errors": _ERRORS, "data": None}),
+        (200, {"errors": _ERRORS, "data": {"lightyearList": None}}),
+        (200, {"errors": _ERRORS, "data": {"lightyearList": {"main": None}}}),
+        (200, {"errors": _ERRORS, "data": {"lightyearList": {"main": {"edges": None}}}}),
+        (200, {"data": {"lightyearList": {"main": {"edges": [_BAD_ASSET], "pageInfo": {}}}}}),
+    ],
+)
 async def test_failed_news_still_gives_the_quote(yahoo, reply):
     yahoo.web.news = reply
     result = await ask_yahoo(yahoo)
     assert not result.is_error
     assert result.content.startswith("INCOMPLETE: the news couldn't be read. Say so.")
     assert "141.83 USD" in result.content
+
+
+async def test_empty_news_feed_is_not_a_failure(yahoo):
+    yahoo.web.news = (200, Web.page(None))
+    result = await ask_yahoo(yahoo)
+    assert result.content.endswith("Headlines: Yahoo returned none.")
+    assert "INCOMPLETE" not in result.content
+
+
+async def test_articles_sent_with_an_error_are_kept(yahoo):
+    yahoo.web.news = (200, Web.page("Chips rally") | {"errors": _ERRORS})
+    result = await ask_yahoo(yahoo)
+    assert '- "Chips rally"' in result.content
+    assert "INCOMPLETE" not in result.content
 
 
 async def test_budget_ends_a_slow_news_feed(monkeypatch, yahoo):
@@ -745,9 +813,15 @@ async def test_budget_ends_a_slow_news_feed(monkeypatch, yahoo):
     assert 1 < yahoo.web.count("nexus-finance") < 13
 
 
-def test_stopped_budget_sends_nothing(yahoo):
-    budget = stocks._Budget(8)
-    budget.stop()
+@pytest.mark.parametrize("seconds", [0.0005, 0.04, 8])
+def test_spent_or_stopped_budget_sends_nothing(monkeypatch, yahoo, seconds):
+    """Half a millisecond would reach libcurl as 0, which means no limit.
+
+    The clock is stopped, or so short a budget would be over by itself."""
+    monkeypatch.setattr(stocks, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    budget = stocks._Budget(seconds)
+    if seconds == 8:
+        budget.stop()
     with pytest.raises(stocks._Unusable, match="took too long"):
         yahoo.source.fetch("NVDA", budget)
     assert yahoo.web.calls == []
