@@ -117,6 +117,7 @@ from agent.sigint import EXIT_INTERRUPTED, hold_sigint
 from agent.system_prompt import build_system_prompt
 from agent.tools import ToolRegistry
 from agent.tools.canvas import canvas_tools
+from agent.tools.stocks import stock_tools
 from agent.turn_state import TurnState, TurnStateMachine
 
 _log = logging.getLogger("agent.loop")
@@ -2190,7 +2191,7 @@ async def run() -> int:
     # ADR-0008 Decision 2: one registry per process, closed on every
     # exit path. A tool whose settings are missing is left out, and an
     # empty registry sends no ``tools`` field.
-    registry = ToolRegistry(canvas_tools())
+    registry = ToolRegistry([*canvas_tools(), *stock_tools()])
     try:
         # #101: load the buffer ONCE — the same instance flows into
         # whichever loop takes control, including the voice→text

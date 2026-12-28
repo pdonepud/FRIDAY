@@ -7648,8 +7648,54 @@ async def test_text_turn_with_canvas(monkeypatch, capsys, mock_claude_client):
         ("assistant", "Let me check. Nothing due."),
     ]
     out = capsys.readouterr().out
-    assert "disabled" not in out
+    assert "canvas_due_soon is disabled" not in out
     assert "user_FAKE" not in out
+
+
+async def test_text_turn_with_stocks(monkeypatch, capsys, mock_claude_client):
+    """#124 — real ``run()`` wiring; Claude and the fetch seam are fake."""
+    from anthropic.types import ToolUseBlock
+
+    from agent import claude
+    from agent.loop import run
+    from agent.tools import stocks
+    from tests.test_claude import _script_rounds
+    from tests.test_stocks import _NEWS, _QUOTE
+
+    asked = []
+
+    def _fetch(self, symbol, budget):
+        asked.append(symbol)
+        return stocks.RawLookup([_QUOTE], _NEWS)
+
+    monkeypatch.setattr(stocks._Yahoo, "preload", lambda self: None)
+    monkeypatch.setattr(stocks._Yahoo, "fetch", _fetch)
+    monkeypatch.setenv("FRIDAY_STOCKS_ENABLED", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    call = ToolUseBlock(id="t1", name="stock_quote", input={"symbol": "NVDA"}, type="tool_use")
+    _script_rounds(
+        mock_claude_client,
+        [(["One sec."], "tool_use", [call]), (["Up a touch at the close."], "end_turn", [])],
+    )
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    _set_text_argv(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    buffer = ConversationBuffer()
+    monkeypatch.setattr("agent.loop.load_session", lambda path: buffer)
+    _make_input_script(monkeypatch, ["what's happening with Nvidia?", EOFError()])
+
+    assert await run() == 0
+    assert asked == ["NVDA"]
+    first, second = (c.kwargs for c in mock_claude_client.messages.stream.call_args_list)
+    assert [t["name"] for t in first["tools"]] == ["stock_quote"]
+    [block] = second["messages"][-1]["content"]
+    assert block["is_error"] is False
+    assert "(NVDA): 141.83 USD" in block["content"]
+    assert [t.content for t in buffer] == [
+        "what's happening with Nvidia?",
+        "One sec. Up a touch at the close.",
+    ]
+    assert "stock_quote is disabled" not in capsys.readouterr().out
 
 
 async def test_voice_turn_with_canvas(monkeypatch, capsys, mock_claude_client):

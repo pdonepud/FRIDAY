@@ -43,6 +43,8 @@ def network_attempts(request, monkeypatch):
     # The feed URL is a secret. Empty rather than unset: load_dotenv never
     # replaces a variable that exists, so a developer's .env can't fill it.
     monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", "")
+    # Likewise, or every ``run()`` test would load yfinance.
+    monkeypatch.setenv("FRIDAY_STOCKS_ENABLED", "")
 
     # A cached client skips the constructor the guard replaces. Reset
     # before the opt-out check: monkeypatch then also undoes whatever an

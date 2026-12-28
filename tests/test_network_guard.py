@@ -12,6 +12,7 @@ import pytest
 import agent.claude
 import agent.stt
 import agent.tools.canvas
+import agent.tools.stocks
 import agent.tts
 from agent.tools import ToolRegistry
 from tests import network_guard
@@ -46,6 +47,15 @@ async def _use_canvas():
     await tool.run({})
 
 
+async def _use_yahoo():
+    """Through the tool's own session, which yfinance is given."""
+    from curl_cffi.requests import Session
+
+    session = agent.tools.stocks._bounded_session(Session)
+    session.budget = agent.tools.stocks._Budget(1)
+    session.get("https://query1.finance.yahoo.com/")
+
+
 @pytest.mark.parametrize(
     ("use", "provider"),
     [
@@ -53,6 +63,7 @@ async def _use_canvas():
         (_use_deepgram, "Deepgram"),
         (_use_elevenlabs, "ElevenLabs"),
         (_use_canvas, "Canvas"),
+        (_use_yahoo, "Yahoo"),
     ],
 )
 async def test_unmocked_provider_raises_and_is_recorded(
