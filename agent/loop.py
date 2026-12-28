@@ -49,12 +49,14 @@ On clean exit:
    :data:`_CLASSIFIER_DRAIN_TIMEOUT_S` budget. On timeout the
    stragglers are explicitly cancelled to avoid "Task was destroyed
    but it is pending!" asyncio warnings.
-2. :func:`run` closes the tool registry. Ctrl+C is held until that is
-   done (:func:`agent.sigint.hold_sigint`).
-3. Control returns to ``agent.__main__``, whose runner tears down.
-4. The ``atexit`` callback registered by #75's
-   :func:`agent.session.register_shutdown_save` fires and writes
-   ``session.json``.
+2. :func:`run` writes ``session.json``. This comes before the tool
+   cleanup because a stuck tool worker can delay steps 3 and 4, and a
+   force-stop during that wait must not lose the conversation (#149).
+3. :func:`run` closes the tool registry. Ctrl+C is held during steps 2
+   and 3 (:func:`agent.sigint.hold_sigint`).
+4. Control returns to ``agent.__main__``, whose runner tears down.
+5. If step 2 failed or never ran, the ``atexit`` callback registered by
+   :func:`agent.session.register_shutdown_save` writes ``session.json``.
 
 ``session.json`` captures conversation Turn state only; classifier
 writes target ``memory.db`` (a different store), so there is no race
@@ -112,6 +114,7 @@ from agent.session import (
     default_session_path,
     load_session,
     register_shutdown_save,
+    save_before_cleanup,
 )
 from agent.sigint import EXIT_INTERRUPTED, hold_sigint
 from agent.system_prompt import build_system_prompt
@@ -2192,7 +2195,9 @@ async def run() -> int:
     # exit path. A tool whose settings are missing is left out, and an
     # empty registry sends no ``tools`` field.
     registry = ToolRegistry([*canvas_tools(), *stock_tools()])
+    buffer: ConversationBuffer | None = None
     try:
+        session_path = default_session_path()
         # #101: load the buffer ONCE — the same instance flows into
         # whichever loop takes control, including the voice→text
         # fallback, so there is no double-load of session.json.
@@ -2202,6 +2207,11 @@ async def run() -> int:
         code = await (text_loop if text_mode else voice_loop)(buffer, registry)
     finally:
         with hold_sigint() as hold:
+            # #149: save first, a stuck tool can delay everything below.
+            # None: startup failed before the load, so there is nothing
+            # to save and an existing file must stay as it is.
+            if buffer is not None:
+                save_before_cleanup(buffer, session_path)
             await registry.aclose()
     # A held press still ends the process the way Ctrl+C does.
     return EXIT_INTERRUPTED if hold.pressed else code

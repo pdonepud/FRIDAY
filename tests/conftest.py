@@ -10,6 +10,7 @@
 # See CodeRabbit finding on PR #59.
 # ---------------------------------------------------------------------------
 import os
+import sys
 
 os.environ.setdefault("PYNPUT_BACKEND_KEYBOARD", "dummy")
 os.environ.setdefault("PYNPUT_BACKEND_MOUSE", "dummy")
@@ -24,6 +25,41 @@ def pytest_configure(config):
         "markers",
         "allow_network: let this test build real provider clients (see tests/network_guard.py)",
     )
+
+
+def _point_data_dir_at(patch, base):
+    """Make ``get_data_dir()`` resolve under ``base`` on this platform.
+
+    It reads the environment on every call, so this covers every module
+    that imported it, and subprocesses inherit it.
+    """
+    patch.setenv("APPDATA", str(base))
+    patch.setenv("XDG_DATA_HOME", str(base))
+    if sys.platform == "darwin":  # no variable of its own there
+        patch.setenv("HOME", str(base))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def data_dir_sentinel(tmp_path_factory):
+    """Outside a test's own data dir, resolving one raises (#149).
+
+    ``run()`` saves the session on exit, so a test that reached the real
+    data dir would overwrite the user's conversation. The base is a
+    regular file, so ``get_data_dir()`` raises ``NotADirectoryError``.
+    Applies to module- and session-scoped fixtures, which are set up
+    before ``_isolated_data_dir``.
+    """
+    sentinel = tmp_path_factory.mktemp("no-data-dir") / "sentinel"
+    sentinel.write_text("tests must not use the real data dir", encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        _point_data_dir_at(patch, sentinel)
+        yield sentinel
+
+
+@pytest.fixture(autouse=True)
+def _isolated_data_dir(monkeypatch, tmp_path):
+    """Give every test its own data dir under ``tmp_path`` (#149)."""
+    _point_data_dir_at(monkeypatch, tmp_path / "data-home")
 
 
 @pytest.fixture(autouse=True)
