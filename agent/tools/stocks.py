@@ -83,6 +83,9 @@ _ON: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 
 _SERVICE: Final[str] = "Yahoo Finance"
 _QUOTE_URL: Final[str] = "https://query1.finance.yahoo.com/v7/finance/quote"
+_NEWS_HOST: Final[str] = "nexus-finance-prod.media.yahoo.com"
+#: The kinds of article yfinance keeps. It drops the rest silently.
+_NEWS_KINDS: Final[frozenset[str]] = frozenset({"Story", "Video", "Outlink"})
 _PACIFIC: Final[ZoneInfo] = ZoneInfo("America/Los_Angeles")
 
 #: Each must end before the next: request, all requests, caller, dispatch.
@@ -203,14 +206,33 @@ def _bounded_session(base: type) -> Any:
 
     class _Bounded(base):
         budget = _Budget(0)
-        last_response: Any = None
+        #: News replies of the current lookup, by request. yfinance sends a
+        #: refused request again, and that reply replaces the first one.
+        news_pages: dict[str, Any] = {}
 
         def request(self, method: str, url: str, **kwargs: Any) -> Any:
             kwargs["timeout"] = self.budget.step()
-            self.last_response = super().request(method, url, **kwargs)
-            return self.last_response
+            response = super().request(method, url, **kwargs)
+            if _NEWS_HOST in url:
+                self.news_pages[json.dumps(kwargs.get("json"))] = response
+            return response
 
     return _Bounded(impersonate="chrome")
+
+
+def _page_is_clean(response: Any) -> bool:
+    """Whether a news reply is free of errors. An empty page can be."""
+    try:
+        body = response.json()
+        edges = body["data"]["lightyearList"]["main"]["edges"]
+        return (
+            response.status_code < 400
+            and not body.get("errors")
+            and isinstance(edges, list)
+            and all(edge["node"]["asset"]["__typename"] in _NEWS_KINDS for edge in edges)
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -219,6 +241,8 @@ class RawLookup:
 
     quotes: list[Any]
     news: list[Any] | None
+    #: ``news`` has articles, but others couldn't be read.
+    news_cut: bool = False
 
 
 class _Source(Protocol):
@@ -301,13 +325,13 @@ class _Yahoo:
             # The class name only: the message can quote the request.
             _log.debug("quote failed: %s", type(exc).__name__)
             raise self._translate(exc) from None
-        news = None
+        news, cut = None, False
         if quotes:
             try:
-                news = self._news(symbol)
+                news, cut = self._news(symbol)
             except Exception as exc:
                 _log.debug("news failed: %s", type(exc).__name__)
-        return RawLookup(quotes, news)
+        return RawLookup(quotes, news, cut)
 
     def _quotes(self, symbol: str) -> list[Any]:
         from yfinance.data import YfData
@@ -319,19 +343,18 @@ class _Yahoo:
             raise ValueError("result is not a list")
         return quotes
 
-    def _news(self, symbol: str) -> list[Any]:
+    def _news(self, symbol: str) -> tuple[list[Any], bool]:
+        """Return the articles, and whether others couldn't be read."""
+        self._session.news_pages = {}
         ticker = self._yf.Ticker(symbol, session=self._session)
         news = ticker.get_news(count=_NEWS_FETCH)
-        # yfinance doesn't check the status of a news reply, and it turns an
-        # error sent with status 200 into an empty list (base.py:748). Only
-        # an empty list of edges means there is no news. Edges that gave no
-        # articles are ones Yahoo couldn't serve.
-        reply = self._session.last_response
-        if reply.status_code >= 400:
+        # yfinance drops errors without a word: error statuses, an error sent
+        # with status 200 (base.py:748) and articles Yahoo couldn't serve.
+        pages = self._session.news_pages.values()
+        failed = not pages or not all(_page_is_clean(page) for page in pages)
+        if not isinstance(news, list) or (failed and not news):
             raise ValueError("news was not served")
-        if not news and reply.json()["data"]["lightyearList"]["main"]["edges"] != []:
-            raise ValueError("news was not served")
-        return news
+        return news, failed
 
     def _translate(self, exc: Exception) -> ToolError:
         from curl_cffi.requests import exceptions as curl
@@ -413,10 +436,12 @@ def _parse_report(raw: RawLookup, symbol: str, now: datetime) -> StockReport:
         gaps.append("the time of the price is missing")
     if regular.base is None:
         gaps.append("the previous close is missing, so the change is unknown")
-    headlines = _headlines(raw.news or [])
+    headlines, rejected = _headlines(raw.news or [])
     # Articles that all turn out unusable are a failed read, not "no news".
     if raw.news is None or (raw.news and not headlines):
         gaps.append("the news couldn't be read")
+    elif raw.news_cut or rejected:
+        gaps.append("some of the news couldn't be read")
 
     unit = quote.get("currency")
     if quote.get("quoteType") == "INDEX":
@@ -490,22 +515,25 @@ def _zone(name: object) -> tzinfo:
         return _PACIFIC
 
 
-def _headlines(news: list[Any]) -> tuple[Headline, ...]:
-    """Return the first few different headlines, in Yahoo's order."""
+def _headlines(news: list[Any]) -> tuple[tuple[Headline, ...], bool]:
+    """Return the first few different headlines, in Yahoo's order.
+
+    The second value says whether any article was unusable.
+    """
+    rejected = False
     kept: list[Headline] = []
     seen: list[set[str]] = []
     for item in news:
         headline = _headline(item)
         if headline is None:
+            rejected = True
             continue
         words = _title_words(headline.title)
-        if any(_same_story(words, other) for other in seen):
+        if len(kept) == _MAX_HEADLINES or any(_same_story(words, other) for other in seen):
             continue
         kept.append(headline)
         seen.append(words)
-        if len(kept) == _MAX_HEADLINES:
-            break
-    return tuple(kept)
+    return tuple(kept), rejected
 
 
 def _headline(item: object) -> Headline | None:

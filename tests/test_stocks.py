@@ -315,13 +315,21 @@ async def test_news_with_nothing_usable_was_not_read(news):
     assert "Yahoo returned none" not in content
 
 
+_SOME_LOST = "INCOMPLETE: some of the news couldn't be read. Say so."
+
+
 async def test_usable_headlines_survive_bad_neighbours():
     news = [_NO_TITLE, article("Chips rally"), article("\x07"), article("Rates hold steady")]
     content = await ask_ok(news=news)
-    assert "INCOMPLETE" not in content
+    assert content.startswith(_SOME_LOST)
     assert "Headlines: 2 shown." in content
     assert '- "Chips rally"' in content
     assert '- "Rates hold steady"' in content
+
+
+async def test_bad_article_after_the_fifth_headline_is_reported():
+    words = ["alpha one", "bravo two", "charlie three", "delta four", "echo five"]
+    assert (await ask_ok(news=[*map(article, words), _NO_TITLE])).startswith(_SOME_LOST)
 
 
 async def test_unusable_news_items_are_skipped():
@@ -747,8 +755,10 @@ def test_yfinance_internals_exist():
     """``YfData`` isn't a public export. An upgrade that moves it, or
     drops something the module relies on, has to fail here."""
     import yfinance
+    from yfinance.base import _NEWS_GRAPHQL_URL_
     from yfinance.data import YfData
 
+    assert stocks._NEWS_HOST in _NEWS_GRAPHQL_URL_  # or no page would be checked
     assert list(inspect.signature(YfData.get_raw_json).parameters)[:3] == ["self", "url", "params"]
     assert "session" in inspect.signature(YfData.__init__).parameters
     assert "session" in inspect.signature(yfinance.Ticker.__init__).parameters
@@ -828,6 +838,7 @@ _BAD_ASSET = {"node": {"asset": {"__typename": "AssetError"}}}
         (200, {"errors": _ERRORS, "data": {"lightyearList": None}}),
         (200, {"errors": _ERRORS, "data": {"lightyearList": {"main": None}}}),
         (200, {"errors": _ERRORS, "data": {"lightyearList": {"main": {"edges": None}}}}),
+        (200, {"data": {"lightyearList": {"main": {"edges": {}}}}}),
         (200, {"data": {"lightyearList": {"main": {"edges": [_BAD_ASSET], "pageInfo": {}}}}}),
     ],
 )
@@ -846,11 +857,65 @@ async def test_empty_news_feed_is_not_a_failure(yahoo):
     assert "INCOMPLETE" not in result.content
 
 
-async def test_articles_sent_with_an_error_are_kept(yahoo):
-    yahoo.web.news = (200, Web.page("Chips rally") | {"errors": _ERRORS})
+def pages(*replies):
+    """Serve ``replies`` in order, one per news request."""
+    left = iter(replies)
+    return lambda _n: next(left)
+
+
+def _asset_errors(cursor=None):
+    """A page of articles Yahoo couldn't serve, with or without a next one."""
+    info = {"hasNextPage": cursor is not None, "endCursor": cursor}
+    return {"data": {"lightyearList": {"main": {"edges": [_BAD_ASSET], "pageInfo": info}}}}
+
+
+async def test_unserved_page_before_an_empty_one_is_a_failure(yahoo):
+    """The last page alone would look like a feed with no news."""
+    yahoo.web.news = pages((200, _asset_errors("next")), (200, Web.page(None)))
+    result = await ask_yahoo(yahoo)
+    assert result.content.startswith("INCOMPLETE: the news couldn't be read. Say so.")
+    assert "Yahoo returned none" not in result.content
+    assert yahoo.web.count("nexus-finance") == 2
+
+
+_GOOD = Web.page("Chips rally")
+_GOOD_THEN_MORE = Web.page("Chips rally", more=True)
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [
+        [(200, _GOOD | {"errors": _ERRORS})],
+        [(200, _asset_errors("next") | {"errors": _ERRORS}), (200, _GOOD)],
+        [(200, _asset_errors("next")), (200, _GOOD)],
+        [(200, _GOOD_THEN_MORE), (200, {"errors": _ERRORS, "data": None})],
+        [(200, _GOOD_THEN_MORE), (200, "<html>")],
+        [(200, _GOOD_THEN_MORE), (500, {}), (500, {})],
+    ],
+    ids=["same page", "error first", "asset first", "error last", "html last", "status last"],
+)
+async def test_articles_next_to_a_failed_page_are_kept(yahoo, replies):
+    yahoo.web.news = pages(*replies)
+    result = await ask_yahoo(yahoo)
+    assert result.content.startswith(_SOME_LOST)
+    assert '- "Chips rally"' in result.content
+    assert "Headlines: 1 shown." in result.content
+
+
+async def test_refused_page_that_works_on_the_second_try_is_clean(yahoo):
+    """yfinance repeats a refused request with new cookies."""
+    yahoo.web.news = pages((401, {"errors": _ERRORS}), (200, _GOOD))
     result = await ask_yahoo(yahoo)
     assert '- "Chips rally"' in result.content
     assert "INCOMPLETE" not in result.content
+
+
+async def test_failed_page_is_forgotten_by_the_next_lookup(yahoo):
+    # The second page fails, and the next lookup has no second page.
+    yahoo.web.news = pages((200, _GOOD_THEN_MORE), (200, {"errors": _ERRORS}))
+    assert "INCOMPLETE" in (await ask_yahoo(yahoo)).content
+    yahoo.web.news = (200, Web.page(None))
+    assert "INCOMPLETE" not in (await ask_yahoo(yahoo)).content
 
 
 async def test_budget_ends_a_slow_news_feed(monkeypatch, yahoo):
