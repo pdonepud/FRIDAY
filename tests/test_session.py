@@ -22,6 +22,7 @@ from agent.session import (
     default_session_path,
     load_session,
     register_shutdown_save,
+    save_before_cleanup,
     save_session,
 )
 
@@ -517,8 +518,34 @@ def test_register_shutdown_save_swallows_save_errors(monkeypatch, caplog, tmp_pa
 
     buf = ConversationBuffer(turn_limit=5)
     path = tmp_path / "session.json"
-    _run_save(buf, path)  # must not raise
-    assert any("atexit save failed" in rec.message for rec in caplog.records)
+    assert _run_save(buf, path) is False  # must not raise
+    assert [rec.message for rec in caplog.records] == ["session save failed: RuntimeError"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_early_save_drops_the_atexit_save_only_if_it_worked(monkeypatch, tmp_path, fails):
+    """#149: a late atexit save must not overwrite a newer session that
+    another FRIDAY wrote, but it is still there after a failed save."""
+    hooks: list = []
+    monkeypatch.setattr(session.atexit, "register", lambda fn, *args: hooks.append(fn))
+    monkeypatch.setattr(session.atexit, "unregister", hooks.remove)
+    buf = ConversationBuffer(turn_limit=5)
+    path = tmp_path / "session.json"
+    register_shutdown_save(buf, path)
+    if fails:
+
+        def boom(*_args):
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(session.os, "replace", boom)
+
+    save_before_cleanup(buf, path)
+
+    assert path.exists() is not fails
+    assert hooks == ([_run_save] if fails else [])
+    # Once dropped, the same pair can be registered again.
+    register_shutdown_save(buf, path)
+    assert hooks == [_run_save]
 
 
 def test_atexit_persists_on_clean_exit(tmp_path):

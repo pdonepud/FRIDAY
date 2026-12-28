@@ -30,9 +30,11 @@ _CHILD = textwrap.dedent(
     """
     import asyncio
     import json
+    import os
     import runpy
     import signal
     import sys
+    import threading
     from pathlib import Path
 
     repo_root, data_dir = sys.argv[1], Path(sys.argv[2])
@@ -52,6 +54,7 @@ _CHILD = textwrap.dedent(
     import agent.ptt
     import agent.session
     import agent.stt
+    import agent.tools
     import agent.tts
     from agent.events import TextDelta, TurnEnd
 
@@ -150,6 +153,19 @@ _CHILD = textwrap.dedent(
         await real_aclose(self)
         print("<registry closed>")
 
+    class _StuckTool:
+        spec = agent.tools.ToolSpec("stuck", "stuck", {"type": "object"}, 5.0, True)
+
+        async def aclose(self):
+            # A worker that never ends, then a force-stop: no more
+            # cleanup and no atexit.
+            worker = asyncio.create_task(asyncio.to_thread(threading.Event().wait))
+            await asyncio.wait({worker}, timeout=0.2)
+            print("<force-stopped>", flush=True)
+            os._exit(99)
+
+    if plan.get("force_stop_in_close"):
+        _patch(agent.loop, "canvas_tools", lambda: [_StuckTool()])
     _patch(agent.memory, "classify_turn_for_memory", _noop)
     _patch(agent.loop, "warm_encoder", _noop)
     # Skip tiktoken: a cold cache would download the vocab.
@@ -278,6 +294,18 @@ def test_ctrl_c_ends_the_session_cleanly(children, scenario):
     assert [t["content"] for t in session["turns"]] == [
         text for n in saved_turns for text in (f"question {n}", f"Answer {n}.")
     ]
+
+
+def test_session_survives_a_force_stop_during_tool_cleanup(tmp_path):
+    """#149: Ctrl+C, then the process is killed while a tool is closing."""
+    result = _run_child({"turns": [None], "force_stop_in_close": True}, tmp_path)
+    detail = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+
+    assert result.returncode == 99, detail
+    lines = [line for line in result.stdout.splitlines() if line]
+    assert lines[-3:] == ["<press>", "[goodbye]", "<force-stopped>"], detail
+    session = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
+    assert [t["content"] for t in session["turns"]] == ["question 1", "Answer 1."]
 
 
 @pytest.mark.parametrize("code", [0, 1, 2])

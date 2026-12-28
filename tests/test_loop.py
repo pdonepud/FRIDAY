@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -7577,6 +7578,95 @@ async def test_run_puts_the_sigint_handler_back_when_closing_fails(monkeypatch, 
     with pytest.raises(RuntimeError, match="close failed"):
         await _run_text_until_eof(monkeypatch)
     assert signal.getsignal(signal.SIGINT) is handler
+
+
+# =================================================================
+# #149 — the session is saved before the tools are closed
+# =================================================================
+
+
+def _saved_texts():
+    from agent.session import default_session_path, load_session
+
+    return [t.content for t in load_session(default_session_path())]
+
+
+async def test_session_is_saved_while_a_stuck_tool_worker_blocks_the_close(monkeypatch):
+    from agent.loop import run
+
+    closing = asyncio.Event()
+    release = threading.Event()
+
+    class _Stuck(_StubTool):
+        async def aclose(self):
+            closing.set()
+            await asyncio.to_thread(release.wait)
+
+    monkeypatch.setattr("agent.loop.canvas_tools", lambda: [_Stuck()])
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    _set_text_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+    _make_input_script(monkeypatch, ["one?", "two?", EOFError()])
+    _script_turns(monkeypatch, [TextDelta("One.")], [TextDelta("Two.")])
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait(
+            {task, asyncio.create_task(closing.wait())}, timeout=10, return_when="FIRST_COMPLETED"
+        )
+        assert closing.is_set()
+        assert not task.done()
+        assert _saved_texts() == ["one?", "One.", "two?", "Two."]
+    finally:
+        release.set()
+        await asyncio.wait({task}, timeout=10)
+    assert task.result() == 0
+
+
+@pytest.mark.parametrize("code", [0, 2])
+async def test_a_failed_early_save_does_not_stop_the_shutdown(monkeypatch, caplog, code):
+    from agent.loop import run
+
+    def _boom(*_args):
+        raise PermissionError("secret detail")
+
+    monkeypatch.setattr("agent.session.os.replace", _boom)
+    built, closed = _track_registries(monkeypatch)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    _set_text_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+
+    async def _loop(buffer, registry):
+        return code
+
+    monkeypatch.setattr("agent.loop.text_loop", _loop)
+
+    assert await run() == code
+    assert closed == built and len(built) == 1
+    logged = [r.getMessage() for r in caplog.records if r.name == "agent.session"]
+    assert logged == ["session save failed: PermissionError"]
+
+
+async def test_startup_failure_before_the_load_leaves_the_session_file_alone(monkeypatch):
+    from agent.loop import run
+    from agent.session import default_session_path
+
+    path = default_session_path()
+    path.write_bytes(b"an earlier conversation")
+
+    def _boom(_path):
+        raise RecursionError("load failed")
+
+    monkeypatch.setattr("agent.loop.load_session", _boom)
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    built, closed = _track_registries(monkeypatch)
+    _set_text_argv(monkeypatch)
+    _set_all_keys(monkeypatch)
+
+    with pytest.raises(RecursionError, match="load failed"):
+        await run()
+    assert path.read_bytes() == b"an earlier conversation"
+    assert closed == built and len(built) == 1
 
 
 # =================================================================

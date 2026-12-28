@@ -48,6 +48,7 @@ Public surface:
     save_session(buffer, path) — atomic JSON write.
     load_session(path, turn_limit) — reconstruct buffer; corrupt → empty.
     register_shutdown_save(buffer, path) — idempotent atexit hook.
+    save_before_cleanup(buffer, path) — early save; drops the atexit hook.
 """
 
 from __future__ import annotations
@@ -92,7 +93,7 @@ def default_session_path() -> Path:
     return get_data_dir() / SESSION_FILENAME
 
 
-def save_session(buffer: ConversationBuffer, path: Path) -> None:
+def save_session(buffer: ConversationBuffer, path: Path) -> bool:
     """Atomically write ``buffer`` to ``path`` as schema-v1 JSON.
 
     Writes to a sibling temp file in ``path.parent``, ``fsync``s, then
@@ -100,8 +101,9 @@ def save_session(buffer: ConversationBuffer, path: Path) -> None:
     ``0o600``; on Windows the parent directory's ACL (from
     :mod:`agent.paths`) governs.
 
-    Failures are logged at WARNING and swallowed — this function is
-    called from ``atexit`` and must never crash interpreter shutdown.
+    Returns whether the file was written. Failures are logged at WARNING,
+    by class name only, and swallowed — this function is called from
+    ``atexit`` and must never crash interpreter shutdown.
     """
     payload: dict[str, Any] = {
         "version": SCHEMA_VERSION,
@@ -143,13 +145,14 @@ def save_session(buffer: ConversationBuffer, path: Path) -> None:
         # path logs a warning and never crashes shutdown; without
         # UnicodeError in this tuple the exception would escape past
         # atexit and surface a traceback on exit.
-        _log.warning("session save failed at %s: %s", path, exc)
+        _log.warning("session save failed: %s", type(exc).__name__)
     finally:
         if tmp_path is not None and not replaced:
             try:
                 Path(tmp_path).unlink(missing_ok=True)
             except OSError:
                 pass  # best-effort cleanup — we already failed above
+    return replaced
 
 
 def load_session(
@@ -254,19 +257,21 @@ def load_session(
     return buf
 
 
-def _run_save(buffer: ConversationBuffer, path: Path) -> None:
-    """Internal atexit callback — wraps :func:`save_session` safely.
+def _run_save(buffer: ConversationBuffer, path: Path) -> bool:
+    """Shutdown save — wraps :func:`save_session` so it never raises.
 
-    An ``atexit`` callback must never raise (an exception there dumps a
-    traceback to stderr during interpreter shutdown and masks any
-    earlier failure). ``save_session`` already swallows ``OSError``, but
-    this outer guard catches anything surprising (serialization
-    exceptions on an exotic Turn subclass, etc.).
+    Returns whether the file was written. An ``atexit`` callback must
+    never raise (an exception there dumps a traceback to stderr during
+    interpreter shutdown and masks any earlier failure). ``save_session``
+    already swallows ``OSError``, but this outer guard catches anything
+    surprising (serialization exceptions on an exotic Turn subclass,
+    etc.).
     """
     try:
-        save_session(buffer, path)
+        return save_session(buffer, path)
     except Exception as exc:  # noqa: BLE001 — atexit must never raise
-        _log.warning("session atexit save failed: %s", exc)
+        _log.warning("session save failed: %s", type(exc).__name__)
+        return False
 
 
 def register_shutdown_save(buffer: ConversationBuffer, path: Path) -> None:
@@ -283,3 +288,20 @@ def register_shutdown_save(buffer: ConversationBuffer, path: Path) -> None:
         return
     _registered.add(key)
     atexit.register(_run_save, buffer, path)
+
+
+def save_before_cleanup(buffer: ConversationBuffer, path: Path) -> None:
+    """Save now, ahead of shutdown work that could get stuck (#149).
+
+    Call once the conversation is over. Never raises.
+
+    A successful save removes the ``atexit`` one. If this process then
+    hangs, a second FRIDAY may write a newer ``session.json``, and a late
+    ``atexit`` save would overwrite it. After a failed save the
+    ``atexit`` one stays, as a second try.
+
+    Removes every registered save: a process has only one session.
+    """
+    if _run_save(buffer, path):
+        atexit.unregister(_run_save)
+        _registered.clear()

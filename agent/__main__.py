@@ -16,8 +16,8 @@ def main() -> int:
     Either way ``runner.close()`` then cancels what is left and waits for
     its cleanup, which after a Ctrl+C includes ``registry.aclose()``.
     Presses are held during that wait, so they neither cut it short nor
-    change the exit code (#143). The session save runs from ``atexit``
-    (#137).
+    change the exit code (#143). ``run()`` saves the session before that
+    cleanup (#149); ``atexit`` does it if that save failed.
     """
     code = EXIT_INTERRUPTED
     try:
