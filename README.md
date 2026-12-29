@@ -304,6 +304,10 @@ file at the repository root. `.env.example` is the template.
 | `ELEVENLABS_API_KEY` | TTS (ElevenLabs streaming via `agent/tts.py`, required for voice mode) | <https://elevenlabs.io/app/settings/api-keys> |
 | `CANVAS_CALENDAR_FEED_URL` | Canvas deadlines via `agent/tools/canvas.py` (Tier 5, optional) | Canvas → Calendar → "Calendar Feed" |
 | `FRIDAY_STOCKS_ENABLED` | Stock prices and headlines via `agent/tools/stocks.py` (Tier 5, optional) | None: set it to `1` |
+| `MAPBOX_TOKEN` | Travel times via `agent/tools/commute.py` (Tier 5, optional) | <https://console.mapbox.com/account/access-tokens/> |
+| `FRIDAY_HOME_LOCATION`, `FRIDAY_WORK_LOCATION`, `FRIDAY_CAMPUS_LOCATION` | Commute places as `lat,lon`. Home and one other are needed | Google Maps: right-click the spot, copy the coordinates |
+| `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00 2027-01-04..2027-03-12` |
+| `FRIDAY_COMMUTE_MODE`, `FRIDAY_EBIKE_SPEED_FACTOR` | `cycling` or `driving`; 0.5 to 2 (optional, default `cycling` and 1) | None |
 
 Setup:
 
@@ -325,6 +329,11 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   time it is from and recent headlines, from Yahoo Finance. It can't trade
   or see any account, and it doesn't give advice. Its library loads in the
   background, so it may not be ready for the first few seconds.
+- **Commute** answers "when should I leave for campus?" for home, work and
+  campus. Cycling is an e-bike estimate without traffic; driving uses
+  Mapbox's traffic. For campus it plans for the next van in your settings,
+  which is not live information about the van. Each question sends the start
+  and end coordinates to Mapbox. They are kept out of logs and answers.
 
 Voice mode interactions:
 

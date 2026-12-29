@@ -12,6 +12,7 @@ import pytest
 import agent.claude
 import agent.stt
 import agent.tools.canvas
+import agent.tools.commute
 import agent.tools.stocks
 import agent.tts
 from agent.tools import ToolRegistry
@@ -47,6 +48,20 @@ async def _use_canvas():
     await tool.run({})
 
 
+def _commute_registry():
+    env = {
+        "MAPBOX_TOKEN": "pk.FAKE",
+        "FRIDAY_HOME_LOCATION": "10.1,-20.1",
+        "FRIDAY_WORK_LOCATION": "10.2,-20.2",
+    }
+    return ToolRegistry(agent.tools.commute.commute_tools(env), env)
+
+
+async def _use_mapbox():
+    [tool] = _commute_registry()._by_name.values()
+    await tool.run({"destination": "work"})
+
+
 async def _use_yahoo():
     """Through the tool's own session, which yfinance is given."""
     from curl_cffi.requests import Session
@@ -64,6 +79,7 @@ async def _use_yahoo():
         (_use_elevenlabs, "ElevenLabs"),
         (_use_canvas, "Canvas"),
         (_use_yahoo, "Yahoo"),
+        (_use_mapbox, "Mapbox"),
     ],
 )
 async def test_unmocked_provider_raises_and_is_recorded(
@@ -90,6 +106,24 @@ async def test_canvas_attempt_swallowed_by_dispatch_is_still_recorded(network_at
     assert result.is_error
     assert network_attempts == ["Canvas"]
     network_attempts.clear()
+
+
+async def test_mapbox_attempt_swallowed_by_dispatch_is_still_recorded(network_attempts):
+    result = await _commute_registry().dispatch("commute_departure", {"destination": "work"})
+    assert result.is_error
+    assert network_attempts == ["Mapbox"]
+    network_attempts.clear()
+
+
+def test_env_file_cannot_supply_real_commute_settings(tmp_path):
+    from dotenv import load_dotenv
+
+    commute = agent.tools.commute
+    names = [commute.TOKEN_ENV, *commute._PLACE_ENV.values()]
+    names += [commute.VAN_ENV, commute.MODE_ENV, commute.FACTOR_ENV]
+    (tmp_path / ".env").write_text("".join(f"{name}=real\n" for name in names))
+    load_dotenv(tmp_path / ".env")
+    assert [os.environ[name] for name in names] == [""] * 7
 
 
 def test_env_file_cannot_supply_the_real_feed_url(tmp_path):
