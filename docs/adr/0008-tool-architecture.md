@@ -1,6 +1,6 @@
 # ADR 0008 — Tool architecture
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-01
 **Supersedes / refines:** refines ADR-0002 (LLM seam); amends ADR-0005 (barge-in — adopts #113's THINKING-origin cancel-and-record); amends ADR-0007 (context budget — tool definitions are fixed cost; within-turn tool rounds exceed the pre-assembly budget by design); amends AGENT.md tier plan (adopts the 7-tier layout reflected in GitHub milestones #5–#11)
 
@@ -315,6 +315,16 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - **Free-text places** are a separate change (#151). Mapbox's Geocoding API documentation limits its results to use with a Mapbox map, and it has no business names, so that change starts by checking the terms of the Search Box API.
 
 **2026-12-29 — Campus means Santa Cruz (#153):** `FRIDAY_CAMPUS_VAN` may include the time the van reaches Santa Cruz, on the same day. On a van day, a campus arrival time at or after the van's departure means arrival in Santa Cruz, and code picks the van or says none arrives in time. Earlier times, and days without a van, mean the Silicon Valley stop. This replaces "Campus means the van stop" in the 2026-12-28 entry.
+
+**2026-12-29 — Accepted after the Tier 5 Windows run ([#126](https://github.com/pdonepud/FRIDAY/issues/126)):** the run passed in text and voice mode, and the status moves from Proposed to Accepted.
+
+- **Text mode.** All 12 checks passed, covering the three tools and requests outside them.
+- **Voice.** Acknowledgement, quiet while the tool runs, then the answer, for all three tools. Barge-in, hold-to-talk, Ctrl+C and a Right Alt tap during a running tool all worked.
+- **More than one tool.** One turn ran commute, then stocks, and answered both. A repeated identical question reused the earlier answer, and changed questions ran the tool again. That is acceptable.
+- **Missing settings.** Each tool turned off on its own with a `[tools]` line that never showed the value.
+- **Timing.** Release to acknowledgement took about 3.4 s and release to answer about 10 s. `tool started` to `tool finished` took 4.5–5.4 s, and about 10 s in one commute run. That span includes any acknowledgement audio still playing, because voice logs `tool started` before that audio ends.
+- **Not covered.** The 3-round tool cap, the prompt with zero tools, and Canvas with real assignments (the feed was empty).
+- **Follow-ups.** Long speech before a tool delays the lookup ([#156](https://github.com/pdonepud/FRIDAY/issues/156)). One option there, starting the tool while the acknowledgement plays, would change Decision 7. Small polish items are in [#157](https://github.com/pdonepud/FRIDAY/issues/157).
 
 ## Open Questions (Not Blocking)
 
