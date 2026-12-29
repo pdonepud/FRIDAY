@@ -24,8 +24,11 @@ From its Directions documentation:
 
 ## The campus van
 
-Campus means the van stop. The timetable is a setting, not live data, and
-every campus answer says so.
+The trip to campus is a ride to the UCSC Silicon Valley van stop, then the
+van to Santa Cruz. Mapbox only plans the ride. On a van day, an arrival time
+at or after the van's departure means Santa Cruz; an earlier one, or any on
+a day without a van, means the stop. The timetable is a setting, not live
+data, and every campus answer says so.
 
 ## The request URL is private
 
@@ -108,12 +111,15 @@ _WEEKDAYS: Final[tuple[str, ...]] = (
     "sunday",
 )
 _DAYS: Final[tuple[str, ...]] = ("today", "tomorrow", *_WEEKDAYS)
+_VAN_STOP: Final[str] = "the Silicon Valley van stop"
+_NO_SCHEDULE: Final[str] = f"No van schedule set ({VAN_ENV})."
 
 #: Public tokens only. A secret one (``sk.``) can carry account privileges.
 _TOKEN = re.compile(r"pk\.[A-Za-z0-9._-]+")
 _LOCATION = re.compile(r"\s*([+-]?[0-9]{1,3}(?:\.[0-9]+)?)\s*,\s*([+-]?[0-9]{1,3}(?:\.[0-9]+)?)\s*")
 _VAN = re.compile(
-    r"([A-Za-z]{3}(?:,\s*[A-Za-z]{3})*)\s+([0-9]{2}:[0-9]{2})\s+"
+    r"([A-Za-z]{3}(?:,\s*[A-Za-z]{3})*)\s+"
+    r"([0-9]{2}:[0-9]{2})(?:\s*>\s*([0-9]{2}:[0-9]{2}))?\s+"
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})\.\.([0-9]{4}-[0-9]{2}-[0-9]{2})"
 )
 _CLOCK_TIME = re.compile(r"([01]?[0-9]|2[0-3]):([0-5][0-9])")
@@ -134,6 +140,8 @@ class VanSchedule:
     leaves: time
     first: date
     last: date
+    #: In Santa Cruz, the same day. ``None`` if the setting leaves it out.
+    arrives: time | None = None
 
     def runs_on(self, day: date) -> bool:
         return self.first <= day <= self.last and day.weekday() in self.weekdays
@@ -146,6 +154,12 @@ class VanSchedule:
                 return van
             day += timedelta(days=1)
         return None
+
+    def describe_next(self, day: date, after: datetime) -> str:
+        van = self.next_departure(day, after)
+        if van is None:
+            return f"The van schedule has no later van. It ends {_day(self.last)}."
+        return f"The next van is {_moment(van)}."
 
 
 @dataclass(frozen=True)
@@ -161,11 +175,23 @@ class Settings:
 
 @dataclass(frozen=True)
 class Goal:
-    """When to be there, in UTC. ``at`` is ``None`` if nobody said."""
+    """When to be there, in UTC.
+
+    For campus, "there" is the van stop. ``at`` is ``None`` if nobody said,
+    or if the van has left.
+    """
 
     at: datetime | None
+    #: ``at`` is when the van leaves.
     is_van: bool = False
     notes: tuple[str, ...] = ()
+    #: When that van reaches Santa Cruz, if the setting says.
+    van_arrives: datetime | None = None
+    #: When the user has to be in Santa Cruz.
+    santa_cruz_by: datetime | None = None
+    #: Why no van gets there by then.
+    no_van: str | None = None
+    gaps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -297,7 +323,7 @@ def _goal_at(at: time, word: str | None, now: datetime) -> Goal:
 def _goal_van(van: VanSchedule | None, word: str | None, now: datetime) -> Goal:
     """The goal for campus when no arrival time was given: the next van."""
     if van is None:
-        return Goal(None, notes=(f"No van schedule is set ({VAN_ENV}).",))
+        return Goal(None, notes=(_NO_SCHEDULE,))
     today = now.astimezone(_PACIFIC).date()
     # On a day with no van there is none to miss, so its name means today.
     leaves_today = van.leaves if van.runs_on(today) else time.max
@@ -310,11 +336,52 @@ def _goal_van(van: VanSchedule | None, word: str | None, now: datetime) -> Goal:
         notes.append(f"Today's {_clock(left)} van has already left.")
     leaves = van.next_departure(day, now)
     if leaves is None:
-        notes.append(f"The van schedule has no later van. It ends {_day(van.last)}.")
+        notes.append(van.describe_next(day, now))
         return Goal(None, notes=tuple(notes))
-    if leaves.astimezone(_PACIFIC).date() != day:
+    if (van_day := leaves.astimezone(_PACIFIC).date()) != day:
         notes.append(f"This is for the next van, {_moment(leaves)}.")
-    return Goal(leaves, is_van=True, notes=tuple(notes))
+    arrives = _instant(van_day, van.arrives) if van.arrives else None
+    return Goal(leaves, is_van=True, notes=tuple(notes), van_arrives=arrives)
+
+
+def _goal_campus(van: VanSchedule | None, at: time, word: str | None, now: datetime) -> Goal:
+    """The goal for campus with a stated arrival time.
+
+    Only the van on the stated day counts: another day's is mentioned, but
+    never planned for instead.
+    """
+    goal = _goal_at(at, word, now)
+    at_stop = f"This is for arriving at {_VAN_STOP}, not Santa Cruz."
+    if van is None:
+        return replace(goal, notes=(*goal.notes, _NO_SCHEDULE, at_stop))
+    day = goal.at.astimezone(_PACIFIC).date()
+    if not van.runs_on(day):
+        notes = (f"{_day(day)} is not a van day.", van.describe_next(day, now), at_stop)
+        return replace(goal, notes=(*goal.notes, *notes))
+    leaves = _instant(day, van.leaves)
+    if at < van.leaves:
+        note = f"{_clock(goal.at)} is before the {_clock(leaves)} van leaves."
+        return replace(goal, notes=(*goal.notes, note, at_stop))
+    needed = replace(goal, santa_cruz_by=goal.at)
+    if leaves <= now:
+        left = f"The {_clock(leaves)} van on {_day(day)} has already left."
+        return replace(needed, at=None, no_van=f"{left} {van.describe_next(day, now)}")
+    planned = replace(needed, at=leaves, is_van=True)
+    if van.arrives is None:
+        gap = (
+            "van arrival time not set, so whether it reaches Santa Cruz "
+            f"by {_clock(goal.at)} is unknown"
+        )
+        return replace(planned, gaps=(gap,))
+    arrives = _instant(day, van.arrives)
+    planned = replace(planned, van_arrives=arrives)
+    if at >= van.arrives:
+        return planned
+    late = (
+        f"The {_clock(leaves)} van reaches Santa Cruz about {_clock(arrives)}, "
+        f"after {_clock(goal.at)}."
+    )
+    return replace(planned, no_van=late)
 
 
 def _leave_by(goal: Goal, minutes: int, mode: str) -> datetime | None:
@@ -396,42 +463,72 @@ def _parse_route(response: httpx.Response) -> Route:
 
 
 def _status(report: CommuteReport) -> str:
-    goal, arrival, leave_by = report.goal.at, report.arrival, report.trip.leave_by
-    if goal is None or leave_by is None:
+    goal, leave_by, no_van = report.goal, report.trip.leave_by, report.goal.no_van
+    # Campus has two ends, so say which one the ride reaches.
+    where = " at the van stop" if report.destination == "campus" else ""
+    arriving = f"Leaving now arrives{where} about {_moment(report.arrival)}"
+    if goal.at is None or leave_by is None:
+        if no_van:
+            return f"STATUS: NO VAN IN TIME. {no_van}"
         return (
-            f"STATUS: NO ARRIVAL TIME. Leaving now arrives about {_moment(arrival)}. "
+            f"STATUS: NO ARRIVAL TIME. {arriving}. "
             "Ask what time they need to be there before giving a leave-by time."
         )
     if report.retrieved_at <= leave_by:
+        if no_van:
+            return (
+                f"STATUS: NO VAN IN TIME. {no_van} To take it anyway, leave by {_moment(leave_by)}."
+            )
         return f"STATUS: ON TIME. Leave by {_moment(leave_by)}."
-    if arrival <= goal:
-        spare = int((goal - arrival).total_seconds() // 60)
+    if report.arrival <= goal.at:
+        spare = int((goal.at - report.arrival).total_seconds() // 60)
         why = "The safety margin is already being used."
         if report.trip.worsening:
             why = "Traffic is estimated to be too slow later."
-        return (
-            f"STATUS: LEAVE NOW. {why} Leaving now arrives "
-            f"about {_moment(arrival)}, {spare} min before."
-        )
-    if not report.goal.is_van:
-        return f"STATUS: TOO LATE. Leaving now arrives about {_moment(arrival)}."
+        head = f"NO VAN IN TIME. {no_van} To take it anyway, leave now." if no_van else "LEAVE NOW."
+        return f"STATUS: {head} {why} {arriving}, {spare} min before."
+    if not goal.is_van:
+        return f"STATUS: TOO LATE. {arriving}."
     later = "There is no later van in the schedule."
     if report.later_van is not None:
         later = f"The next van after it is {_moment(report.later_van)}."
-    return f"STATUS: YOU WILL MISS THE VAN. Leaving now arrives about {_moment(arrival)}. {later}"
+    head = "YOU WILL MISS THE VAN."
+    if no_van:
+        head = f"NO VAN IN TIME. {no_van} You will miss that van too."
+    return f"STATUS: {head} {arriving}. {later}"
+
+
+def _goal_lines(report: CommuteReport) -> list[str]:
+    goal, lines = report.goal, []
+    if goal.santa_cruz_by is not None:
+        lines.append(f"Needed in Santa Cruz by: {_moment(goal.santa_cruz_by)}.")
+    if goal.is_van and goal.at is not None:
+        arrives = "van arrival time not set"
+        if goal.van_arrives is not None:
+            arrives = f"arrives Santa Cruz about {_clock(goal.van_arrives)}"
+        lines.append(
+            f"Van: {_moment(goal.at)} van from Silicon Valley, {arrives} "
+            "— from your settings, not live."
+        )
+    elif goal.at is not None:
+        label = "Arrive at the van stop by" if report.destination == "campus" else "Arrive by"
+        lines.append(f"{label}: {_moment(goal.at)}.")
+    return lines
 
 
 def _render(report: CommuteReport) -> str:
     """Turn ``report`` into text. It is always far below the registry's cap."""
     trip, goal, cycling = report.trip, report.goal, report.mode == "cycling"
-    lines = [f"INCOMPLETE: {'; '.join(trip.gaps)}. Say so."] if trip.gaps else []
+    gaps = (*goal.gaps, *trip.gaps)
+    lines = [f"INCOMPLETE: {'; '.join(gaps)}. Say so."] if gaps else []
     lines.append(_status(report))
     lines.extend(goal.notes)
-    if goal.at is not None:
-        label = "Van leaves campus" if goal.is_van else "Arrive by"
-        lines.append(f"{label}: {_moment(goal.at)}.")
+    lines.extend(_goal_lines(report))
+    origin, destination = (
+        _VAN_STOP if place == "campus" else place for place in (report.origin, report.destination)
+    )
     lines.append(
-        f"Trip: {report.origin} to {report.destination}, {trip.minutes} min, "
+        f"Trip: {origin} to {destination}, {trip.minutes} min, "
         f"{trip.miles:.1f} mi, {report.mode}. {trip.traffic}"
     )
     if goal.at is not None:
@@ -503,7 +600,10 @@ class CommuteDeparture:
         name="commute_departure",
         description=(
             "Work out when the user should leave for home, work or campus, or how long the "
-            "trip takes. For campus, leave out arrive_by to plan for the next campus van. "
+            "trip takes. campus is the trip to UCSC Santa Cruz: a ride to the UCSC Silicon Valley "
+            "van stop, then the campus van. 'Be on campus by 9' means in Santa Cruz by 9: pass "
+            "arrive_by 09:00 unchanged and the tool picks the van. Leave out arrive_by to plan "
+            "for the next van. "
             "Only these three places are set up; other addresses aren't yet. "
             "Call it again for every question about leaving: earlier answers go out of date. "
             "Use the leave-by time and status it gives; don't work them out yourself. "
@@ -520,7 +620,10 @@ class CommuteDeparture:
                 },
                 "arrive_by": {
                     "type": "string",
-                    "description": "Arrival time if the user gave one, 24-hour, such as 17:00.",
+                    "description": (
+                        "Arrival time if the user gave one, 24-hour, such as 17:00. "
+                        "For campus, the time to be in Santa Cruz."
+                    ),
                 },
                 "arrive_day": {
                     "type": "string",
@@ -582,11 +685,10 @@ class CommuteDeparture:
                     is_error=True,
                 )
 
-        if at is not None:
+        if at is not None and destination == "campus":
+            goal = _goal_campus(settings.van, at, word, now)
+        elif at is not None:
             goal = _goal_at(at, word, now)
-            if destination == "campus":
-                note = "The van schedule wasn't used, because an arrival time was given."
-                goal = replace(goal, notes=(*goal.notes, note))
         elif destination == "campus":
             goal = _goal_van(settings.van, word, now)
         elif word is not None:
@@ -686,7 +788,7 @@ class CommuteDeparture:
 
 
 class _BadVanTime(ValueError):
-    """The van leaves at a time that can be skipped or happen twice."""
+    """A van time that can be skipped or happen twice."""
 
 
 @dataclass
@@ -740,14 +842,15 @@ def _parse_van(value: str) -> VanSchedule:
     short = [name[:3] for name in _WEEKDAYS]
     weekdays = frozenset(short.index(day.strip().lower()) for day in match[1].split(","))
     leaves = time.fromisoformat(match[2])
-    first, last = date.fromisoformat(match[3]), date.fromisoformat(match[4])
-    if last < first:
+    arrives = time.fromisoformat(match[3]) if match[3] else None
+    first, last = date.fromisoformat(match[4]), date.fromisoformat(match[5])
+    if last < first or (arrives is not None and arrives <= leaves):
         raise ValueError
     # 2:00-2:59 is skipped in March and 1:00-1:59 repeats in November.
     # Refused on every date, which is simpler than checking each one.
-    if leaves.hour in (1, 2):
+    if leaves.hour in (1, 2) or (arrives is not None and arrives.hour in (1, 2)):
         raise _BadVanTime
-    return VanSchedule(weekdays, leaves, first, last)
+    return VanSchedule(weekdays, leaves, first, last, arrives)
 
 
 def _parse_mode(value: str) -> str:
@@ -780,7 +883,7 @@ def commute_tools(env: Mapping[str, str] | None = None) -> list[Tool]:
     settings = Settings(
         token=token or "",
         places=places,
-        van=reader.read(VAN_ENV, _parse_van, '"Tue,Thu 08:00 2027-01-04..2027-03-12"'),
+        van=reader.read(VAN_ENV, _parse_van, '"Tue,Thu 08:00>09:00 2027-01-04..2027-03-12"'),
         mode=reader.read(MODE_ENV, _parse_mode, "cycling or driving") or "cycling",
         ebike_factor=reader.read(FACTOR_ENV, _parse_factor, "a number from 0.5 to 2") or 1.0,
     )

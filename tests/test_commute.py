@@ -101,8 +101,10 @@ async def test_van_on_a_later_day_renders_in_full():
             "STATUS: ON TIME. Leave by Tue Jan 5, 7:30 AM PST.",
             "Today (Sun Jan 3) is not a van day.",
             "This is for the next van, Tue Jan 5, 8:00 AM PST.",
-            "Van leaves campus: Tue Jan 5, 8:00 AM PST.",
-            "Trip: home to campus, 20 min, 5.0 mi, cycling. E-bike estimate, no traffic.",
+            "Van: Tue Jan 5, 8:00 AM PST van from Silicon Valley, van arrival time not set "
+            "— from your settings, not live.",
+            "Trip: home to the Silicon Valley van stop, 20 min, 5.0 mi, cycling. "
+            "E-bike estimate, no traffic.",
             "Margin: 5 min cycling buffer + 5 min to board.",
             "Assumption: e-bike speed factor 1.",
             "Assumption: van time is from your settings, not live. "
@@ -120,21 +122,23 @@ async def test_van_on_a_later_day_renders_in_full():
         (
             pacific(5, 7, 31),
             "LEAVE NOW. The safety margin is already being used. "
-            "Leaving now arrives about Tue Jan 5, 7:51 AM PST, 9 min before.",
+            "Leaving now arrives at the van stop about Tue Jan 5, 7:51 AM PST, 9 min before.",
         ),
         (
             pacific(5, 7, 40),
             "LEAVE NOW. The safety margin is already being used. "
-            "Leaving now arrives about Tue Jan 5, 8:00 AM PST, 0 min before.",
+            "Leaving now arrives at the van stop about Tue Jan 5, 8:00 AM PST, 0 min before.",
         ),
         (
             pacific(5, 7, 40, second=1),
-            "YOU WILL MISS THE VAN. Leaving now arrives about Tue Jan 5, 8:01 AM PST. "
+            "YOU WILL MISS THE VAN. Leaving now arrives at the van stop "
+            "about Tue Jan 5, 8:01 AM PST. "
             "The next van after it is Thu Jan 7, 8:00 AM PST.",
         ),
         (
             pacific(11, 7, 59, month=3),
-            "YOU WILL MISS THE VAN. Leaving now arrives about Thu Mar 11, 8:19 AM PST. "
+            "YOU WILL MISS THE VAN. Leaving now arrives at the van stop "
+            "about Thu Mar 11, 8:19 AM PST. "
             "There is no later van in the schedule.",
         ),
     ],
@@ -146,19 +150,19 @@ async def test_class_day_status(now, status):
 
 
 @pytest.mark.parametrize(
-    ("inp", "now", "minute"),
+    ("inp", "now", "arrives"),
     [
-        ({**WORK, "arrive_by": "08:11"}, pacific(5, 8, 0, second=40), "8:11"),
-        (CAMPUS, pacific(5, 7, 49, second=40), "8:00"),
+        ({**WORK, "arrive_by": "08:11"}, pacific(5, 8, 0, second=40), "about Tue Jan 5, 8:11"),
+        (CAMPUS, pacific(5, 7, 49, second=40), "at the van stop about Tue Jan 5, 8:00"),
     ],
 )
-async def test_arrival_is_rounded_once(inp, now, minute):
+async def test_arrival_is_rounded_once(inp, now, arrives):
     """620 s from :40 is exactly on the minute, though it is "11 min"."""
     route = {"duration": 620, "distance": 1609.344}
     content = await ask_ok(inp, Mapbox(reply(routes=[route])), now=now)
     assert content.startswith(
         "STATUS: LEAVE NOW. The safety margin is already being used. "
-        f"Leaving now arrives about Tue Jan 5, {minute} AM PST, 0 min before."
+        f"Leaving now arrives {arrives} AM PST, 0 min before."
     )
     assert "11 min, 1.0 mi" in content
 
@@ -185,12 +189,12 @@ async def test_after_the_van_left_plans_for_the_next_one(now):
     ("inp", "now", "env", "note"),
     [
         (CAMPUS, pacific(12, 9, month=3), {}, "has no later van. It ends Fri Mar 12."),
-        (CAMPUS, _SUNDAY, {"FRIDAY_CAMPUS_VAN": ""}, "No van schedule is set (FRIDAY_CAMPUS_VAN)."),
+        (CAMPUS, _SUNDAY, {"FRIDAY_CAMPUS_VAN": ""}, "No van schedule set (FRIDAY_CAMPUS_VAN)."),
     ],
 )
 async def test_no_van_to_plan_for(inp, now, env, note):
     content = await ask_ok(inp, now=now, **env)
-    assert content.startswith("STATUS: NO ARRIVAL TIME. Leaving now arrives about ")
+    assert content.startswith("STATUS: NO ARRIVAL TIME. Leaving now arrives at the van stop")
     assert note in content
     assert "Leave by" not in content
 
@@ -199,15 +203,155 @@ async def test_first_van_is_not_before_the_schedule_starts():
     content = await ask_ok(
         CAMPUS, now=pacific(3, 12), FRIDAY_CAMPUS_VAN="tue 08:00 2027-01-06..2027-02-01"
     )
-    assert "Van leaves campus: Tue Jan 12, 8:00 AM PST." in content
+    assert "Van: Tue Jan 12, 8:00 AM PST van" in content
 
 
-async def test_stated_arrival_time_replaces_the_van():
-    content = await ask_ok({**CAMPUS, "arrive_by": "10:00", "arrive_day": "tuesday"})
-    assert "Leave by Tue Jan 5, 9:35 AM PST." in content
-    assert "Arrive by: Tue Jan 5, 10:00 AM PST." in content
-    assert "The van schedule wasn't used" in content
+# --- being in Santa Cruz by a time (#153) --------------------------------
+
+ARRIVES = {"FRIDAY_CAMPUS_VAN": "Tue,Thu 08:00>09:00 2027-01-04..2027-03-12"}
+_VAN_LEG = (
+    "Van: Tue Jan 5, 8:00 AM PST van from Silicon Valley, "
+    "arrives Santa Cruz about 9:00 AM — from your settings, not live."
+)
+_AT_STOP = "This is for arriving at the Silicon Valley van stop, not Santa Cruz."
+_LATE = "STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, after 8:30 AM. "
+
+
+def by(clock: str, day: str = "tuesday") -> dict[str, str]:
+    return {**CAMPUS, "arrive_by": clock, "arrive_day": day}
+
+
+async def test_nine_o_clock_class_on_a_van_day():
+    """The case from #125's live check, which used to say 8:26."""
+    content = await ask_ok(
+        by("09:00"), Mapbox(reply(40)), FRIDAY_EBIKE_SPEED_FACTOR="1.4", **ARRIVES
+    )
+    assert content.splitlines()[:5] == [
+        "STATUS: ON TIME. Leave by Tue Jan 5, 7:21 AM PST.",
+        "Needed in Santa Cruz by: Tue Jan 5, 9:00 AM PST.",
+        _VAN_LEG,
+        "Trip: home to the Silicon Valley van stop, 29 min, 5.0 mi, cycling. "
+        "E-bike estimate, no traffic.",
+        "Margin: 5 min cycling buffer + 5 min to board.",
+    ]
+
+
+@pytest.mark.parametrize("clock", ["09:00", "09:01", "10:00"])
+async def test_van_that_arrives_in_time(clock):
+    content = await ask_ok(by(clock), **ARRIVES)
+    assert content.startswith("STATUS: ON TIME. Leave by Tue Jan 5, 7:30 AM PST.")
+    assert _VAN_LEG in content.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("clock", "said"), [("08:00", "8:00"), ("08:30", "8:30"), ("08:59", "8:59")]
+)
+async def test_van_that_arrives_too_late(clock, said):
+    content = await ask_ok(by(clock), **ARRIVES)
+    assert content.splitlines()[:3] == [
+        f"STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, after {said} "
+        "AM. To take it anyway, leave by Tue Jan 5, 7:30 AM PST.",
+        f"Needed in Santa Cruz by: Tue Jan 5, {said} AM PST.",
+        _VAN_LEG,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("now", "advice"),
+    [
+        (
+            pacific(5, 7, 35),
+            "To take it anyway, leave now. The safety margin is already being used. "
+            "Leaving now arrives at the van stop about Tue Jan 5, 7:55 AM PST, 5 min before.",
+        ),
+        (
+            pacific(5, 7, 50),
+            "You will miss that van too. Leaving now arrives at the van stop about "
+            "Tue Jan 5, 8:10 AM PST. The next van after it is Thu Jan 7, 8:00 AM PST.",
+        ),
+    ],
+)
+async def test_too_late_a_van_when_it_is_time_to_go(now, advice):
+    content = await ask_ok(by("08:30"), now=now, **ARRIVES)
+    assert content.splitlines()[0] == _LATE + advice
+
+
+@pytest.mark.parametrize("env", [{}, ARRIVES])
+@pytest.mark.parametrize(("clock", "leave"), [("07:30", "7:05"), ("07:59", "7:34")])
+async def test_time_before_the_van_leaves_means_the_stop(env, clock, leave):
+    content = await ask_ok(by(clock), **env)
+    said = clock.lstrip("0")
+    assert content.splitlines()[:4] == [
+        f"STATUS: ON TIME. Leave by Tue Jan 5, {leave} AM PST.",
+        f"{said} AM is before the 8:00 AM van leaves.",
+        _AT_STOP,
+        f"Arrive at the van stop by: Tue Jan 5, {said} AM PST.",
+    ]
     assert "to board" not in content
+
+
+@pytest.mark.parametrize(("clock", "said"), [("08:00", "8:00"), ("10:00", "10:00")])
+async def test_unknown_van_arrival_plans_for_the_van_and_says_so(clock, said):
+    content = await ask_ok(by(clock))
+    assert content.splitlines()[:3] == [
+        "INCOMPLETE: van arrival time not set, so whether it reaches Santa Cruz "
+        f"by {said} AM is unknown. Say so.",
+        "STATUS: ON TIME. Leave by Tue Jan 5, 7:30 AM PST.",
+        f"Needed in Santa Cruz by: Tue Jan 5, {said} AM PST.",
+    ]
+
+
+@pytest.mark.parametrize("env", [{}, ARRIVES])
+@pytest.mark.parametrize(
+    ("now", "later"),
+    [
+        (pacific(5, 8, 0), "The next van is Thu Jan 7, 8:00 AM PST."),
+        (pacific(11, 8, 20, month=3), "The van schedule has no later van. It ends Fri Mar 12."),
+    ],
+)
+async def test_van_that_already_left_is_not_swapped_for_another_day(env, now, later):
+    content = await ask_ok(by("10:00", "today"), now=now, **env)
+    day = "Tue Jan 5" if now.month == 1 else "Thu Mar 11"
+    assert content.splitlines()[:2] == [
+        f"STATUS: NO VAN IN TIME. The 8:00 AM van on {day} has already left. {later}",
+        f"Needed in Santa Cruz by: {day}, 10:00 AM PST.",
+    ]
+    assert "eave by" not in content
+
+
+async def test_day_without_a_van_means_the_stop():
+    content = await ask_ok(by("09:00", "wednesday"), **ARRIVES)
+    assert content.splitlines()[:5] == [
+        "STATUS: ON TIME. Leave by Wed Jan 6, 8:35 AM PST.",
+        "Wed Jan 6 is not a van day.",
+        "The next van is Thu Jan 7, 8:00 AM PST.",
+        _AT_STOP,
+        "Arrive at the van stop by: Wed Jan 6, 9:00 AM PST.",
+    ]
+
+
+async def test_no_schedule_means_the_stop():
+    content = await ask_ok(by("09:00"), FRIDAY_CAMPUS_VAN="")
+    assert content.splitlines()[:4] == [
+        "STATUS: ON TIME. Leave by Tue Jan 5, 8:35 AM PST.",
+        "No van schedule set (FRIDAY_CAMPUS_VAN).",
+        _AT_STOP,
+        "Arrive at the van stop by: Tue Jan 5, 9:00 AM PST.",
+    ]
+
+
+async def test_next_van_says_when_it_reaches_santa_cruz():
+    content = await ask_ok(CAMPUS, **ARRIVES)
+    assert content.startswith("STATUS: ON TIME. Leave by Tue Jan 5, 7:30 AM PST.")
+    assert _VAN_LEG in content.splitlines()
+    assert "Needed in Santa Cruz" not in content
+
+
+def test_description_says_campus_is_santa_cruz():
+    spec = CommuteDeparture.spec
+    assert "campus is the trip to UCSC Santa Cruz" in spec.description
+    assert "pass arrive_by 09:00 unchanged" in spec.description
+    assert "Santa Cruz" in spec.input_schema["properties"]["arrive_by"]["description"]
 
 
 @pytest.mark.parametrize(
@@ -268,14 +412,14 @@ async def test_weekday_that_is_today(now, resolved, note):
 )
 async def test_weekday_that_is_today_for_the_van(now, resolved, note):
     content = await ask_ok({**CAMPUS, "arrive_day": "tuesday"}, now=now)
-    assert f"Van leaves campus: {resolved}, 8:00 AM PST." in content
+    assert f"Van: {resolved}, 8:00 AM PST van" in content
     assert note in content.splitlines()
 
 
 async def test_naming_today_on_a_day_without_a_van_does_not_skip_tomorrow():
     content = await ask_ok({**CAMPUS, "arrive_day": "monday"}, now=pacific(4, 21))
     assert "Monday was taken as today, Mon Jan 4." in content
-    assert "Van leaves campus: Tue Jan 5, 8:00 AM PST." in content
+    assert "Van: Tue Jan 5, 8:00 AM PST van" in content
 
 
 async def test_named_day_without_a_van():
@@ -469,7 +613,7 @@ async def test_leaving_now_uses_the_travel_time_now():
     content = await ask_ok({**CAMPUS, "mode": "driving"}, mapbox, now=pacific(5, 7, 5))
     assert content.startswith(
         "STATUS: LEAVE NOW. Traffic is estimated to be too slow later. "
-        "Leaving now arrives about Tue Jan 5, 7:35 AM PST, 25 min before."
+        "Leaving now arrives at the van stop about Tue Jan 5, 7:35 AM PST, 25 min before."
     )
     assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
     assert "wasn't checked" not in content
@@ -768,8 +912,17 @@ def test_van_schedule_is_read():
     van = tool._settings.van
     assert (van.weekdays, f"{van.leaves:%H:%M}") == ({1, 3}, "07:45")
     assert (van.first, van.last) == (date(2027, 1, 4), date(2027, 3, 12))
+    assert van.arrives is None
     assert van.runs_on(date(2027, 3, 11))
     assert not van.runs_on(date(2027, 3, 16))
+
+
+@pytest.mark.parametrize("times", ["08:00>09:00", "08:00 > 09:00"])
+def test_van_arrival_time_is_read(times):
+    [tool] = commute_tools({**ENV, "FRIDAY_CAMPUS_VAN": f"Tue {times} 2027-01-04..2027-03-12"})
+    van = tool._settings.van
+    assert (f"{van.leaves:%H:%M}", f"{van.arrives:%H:%M}") == ("08:00", "09:00")
+    assert (van.first, van.last) == (date(2027, 1, 4), date(2027, 3, 12))
 
 
 @pytest.mark.parametrize("name", ["MAPBOX_TOKEN", "FRIDAY_HOME_LOCATION"])
@@ -810,6 +963,11 @@ def test_at_least_one_destination_is_needed(capsys):
         ("FRIDAY_CAMPUS_VAN", "Tue 24:77 2027-01-04..2027-03-12"),
         ("FRIDAY_CAMPUS_VAN", "Tue 08:00 2027-02-30..2027-03-12"),
         ("FRIDAY_CAMPUS_VAN", "Tue 08:00 2027-03-12..2027-01-04"),
+        ("FRIDAY_CAMPUS_VAN", "Tue 08:00>08:00 2027-01-04..2027-03-12"),
+        ("FRIDAY_CAMPUS_VAN", "Tue 09:00>08:00 2027-01-04..2027-03-12"),
+        ("FRIDAY_CAMPUS_VAN", "Tue 23:30>00:30 2027-01-04..2027-03-12"),
+        ("FRIDAY_CAMPUS_VAN", "Tue 08:00> 2027-01-04..2027-03-12"),
+        ("FRIDAY_CAMPUS_VAN", "Tue 08:00>24:77 2027-01-04..2027-03-12"),
         ("FRIDAY_COMMUTE_MODE", "SECRETVALUE"),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "SECRETVALUE"),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "0.49"),
@@ -827,9 +985,11 @@ def test_wrong_setting_disables_the_tool_without_showing_it(capsys, name, value)
     assert not [part for part in ("SECRETVALUE", "77", "Foo", "0.49", "2.01") if part in shown]
 
 
-@pytest.mark.parametrize("leaves", ["01:00", "01:59", "02:00", "02:59"])
-def test_van_time_in_the_clock_change_window_is_refused(capsys, leaves):
-    env = {**ENV, "FRIDAY_CAMPUS_VAN": f"Tue,Thu {leaves} 2027-01-04..2027-03-12"}
+@pytest.mark.parametrize(
+    "times", ["01:00", "01:59", "02:00", "02:59", "00:30>01:00", "00:30>02:59"]
+)
+def test_van_time_in_the_clock_change_window_is_refused(capsys, times):
+    env = {**ENV, "FRIDAY_CAMPUS_VAN": f"Tue,Thu {times} 2027-01-04..2027-03-12"}
     assert ToolRegistry(commute_tools(env), env).names() == []
     assert capsys.readouterr().out == (
         "[tools] commute_departure is disabled — van time in FRIDAY_CAMPUS_VAN falls in the "
