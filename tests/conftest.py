@@ -81,6 +81,17 @@ def network_attempts(request, monkeypatch):
     monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", "")
     # Likewise, or every ``run()`` test would load yfinance.
     monkeypatch.setenv("FRIDAY_STOCKS_ENABLED", "")
+    # The token is a secret and the locations are real addresses.
+    for name in (
+        "MAPBOX_TOKEN",
+        "FRIDAY_HOME_LOCATION",
+        "FRIDAY_WORK_LOCATION",
+        "FRIDAY_CAMPUS_LOCATION",
+        "FRIDAY_CAMPUS_VAN",
+        "FRIDAY_COMMUTE_MODE",
+        "FRIDAY_EBIKE_SPEED_FACTOR",
+    ):
+        monkeypatch.setenv(name, "")
 
     # A cached client skips the constructor the guard replaces. Reset
     # before the opt-out check: monkeypatch then also undoes whatever an

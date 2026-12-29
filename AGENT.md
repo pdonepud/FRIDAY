@@ -64,9 +64,9 @@ Ordered by how central they are to daily use:
    `modules/stocks.py` and `modules/news.py`. Read-only — no trade
    execution.
 3. **Commute departure time** — "When should I leave for
-   campus?" uses Mapbox Directions — cycling by default (no live
-   traffic), driving-traffic when I set it — and gives a
-   departure time.
+   campus?" uses Mapbox Directions — cycling by default (an e-bike
+   estimate, no live traffic), driving-traffic when I set it — and
+   gives a departure time for work, home or the campus van.
 
 Deferred to later tiers:
 - Assignment *reminders* — this is Tier 6 heartbeat work, not a Tier 5
