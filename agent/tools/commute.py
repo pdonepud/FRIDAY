@@ -13,8 +13,9 @@ From its Directions documentation:
   arrival time, and has no speed setting. An e-bike is estimated by
   dividing its duration by ``FRIDAY_EBIKE_SPEED_FACTOR``.
 * ``mapbox/driving-traffic`` accepts ``depart_at`` but not ``arrive_by``.
-  So the first request finds the travel time now, and the second asks for
-  the departure that suggests.
+  So the first request finds the travel time now, and the second checks
+  the departure that suggests. If that one is too slow, the leave-by time
+  is moved earlier and marked as not checked. There is no third request.
 * Where Mapbox has no traffic data, that profile quietly answers without
   it. ``duration_typical`` is only sent with traffic, so without it the
   result says traffic isn't confirmed.
@@ -175,10 +176,16 @@ class Route:
 
 @dataclass(frozen=True)
 class Trip:
+    """The route for leaving at ``leave_by``, or now if that has passed."""
+
     minutes: int
     miles: float
     traffic: str
     gaps: tuple[str, ...]
+    #: ``None`` when there is no arrival time.
+    leave_by: datetime | None
+    #: Leaving now is in good time, but later traffic is too slow.
+    worsening: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,12 +203,11 @@ class CommuteReport:
     later_van: datetime | None = None
 
     @property
-    def margin(self) -> timedelta:
-        return _margin(self.mode, self.goal)
-
-    @property
     def arrival(self) -> datetime:
-        """When someone leaving now gets there, rounded up to the minute."""
+        """When someone leaving now gets there, rounded up to the minute.
+
+        Only meaningful when ``trip`` is the route for leaving now.
+        """
         at = self.retrieved_at + timedelta(minutes=self.trip.minutes)
         whole = at.replace(second=0, microsecond=0)
         return whole if whole == at else whole + timedelta(minutes=1)
@@ -304,8 +310,15 @@ def _goal_van(van: VanSchedule | None, word: str | None, now: datetime) -> Goal:
     return Goal(leaves, is_van=True, notes=tuple(notes))
 
 
-def _margin(mode: str, goal: Goal) -> timedelta:
-    return timedelta(minutes=_BUFFER_MIN[mode] + (_BOARDING_MIN if goal.is_van else 0))
+def _leave_by(goal: Goal, minutes: int, mode: str) -> datetime | None:
+    if goal.at is None:
+        return None
+    margin = _BUFFER_MIN[mode] + (_BOARDING_MIN if goal.is_van else 0)
+    return goal.at - timedelta(minutes=minutes + margin)
+
+
+def _minutes(seconds: float) -> int:
+    return math.ceil(seconds / 60)
 
 
 # --- reading the reply ---------------------------------------------------
@@ -356,19 +369,21 @@ def _parse_route(response: httpx.Response) -> Route:
 
 
 def _status(report: CommuteReport) -> str:
-    goal, arrival = report.goal.at, report.arrival
-    if goal is None:
+    goal, arrival, leave_by = report.goal.at, report.arrival, report.trip.leave_by
+    if goal is None or leave_by is None:
         return (
             f"STATUS: NO ARRIVAL TIME. Leaving now arrives about {_moment(arrival)}. "
             "Ask what time they need to be there before giving a leave-by time."
         )
-    leave_by = goal - timedelta(minutes=report.trip.minutes) - report.margin
     if report.retrieved_at <= leave_by:
         return f"STATUS: ON TIME. Leave by {_moment(leave_by)}."
     if arrival <= goal:
         spare = int((goal - arrival).total_seconds() // 60)
+        why = "The safety margin is already being used."
+        if report.trip.worsening:
+            why = "Traffic is predicted to be too slow later."
         return (
-            f"STATUS: LEAVE NOW. The safety margin is already being used. Leaving now arrives "
+            f"STATUS: LEAVE NOW. {why} Leaving now arrives "
             f"about {_moment(arrival)}, {spare} min before."
         )
     if not report.goal.is_van:
@@ -546,6 +561,9 @@ class CommuteDeparture:
                 goal = replace(goal, notes=(*goal.notes, note))
         elif destination == "campus":
             goal = _goal_van(settings.van, word, now)
+        elif word is not None:
+            note = f"{word.capitalize()} wasn't used: a day needs an arrival time too."
+            goal = Goal(None, notes=(note,))
         else:
             goal = Goal(None)
         later_van = None
@@ -570,27 +588,42 @@ class CommuteDeparture:
             for place, meters in zip((origin, destination), route.snapped, strict=False)
             if meters > _MAX_SNAP_M
         ]
-        if mode == "cycling":
-            seconds = route.seconds / self._settings.ebike_factor
-            traffic = "E-bike estimate, no traffic."
-        else:
-            seconds, has_traffic = route.seconds, route.has_traffic
-            traffic = "Includes live traffic as of now."
-            depart = None
-            if goal.at is not None:
-                depart = goal.at - timedelta(seconds=seconds) - _margin(mode, goal)
-            if depart is not None and depart > now + timedelta(minutes=1):
-                try:
-                    later = await self._route(origin, destination, mode, deadline, depart)
-                except ToolError as exc:
-                    _log.debug("second route failed: %s", type(exc).__name__)
-                    gaps.append("traffic at departure time is unknown, so this uses traffic now")
+        cycling = mode == "cycling"
+        minutes = _minutes(route.seconds / (self._settings.ebike_factor if cycling else 1))
+        # When to leave if the trip takes as long as it does now.
+        checked = _leave_by(goal, minutes, mode)
+        leave_by, worsening = checked, False
+        traffic, unchecked = "Includes live traffic as of now.", ""
+        if not cycling and checked is not None and checked > now + timedelta(minutes=1):
+            try:
+                later = await self._route(origin, destination, mode, deadline, checked)
+            except ToolError as exc:
+                _log.debug("second route failed: %s", type(exc).__name__)
+                gaps.append("traffic at departure time is unknown, so this uses traffic now")
+            else:
+                later_minutes = _minutes(later.seconds)
+                if later_minutes > minutes:
+                    leave_by = _leave_by(goal, later_minutes, mode)
+                    unchecked = " Traffic at the earlier leave-by time wasn't checked. Say so."
+                if leave_by is not None and leave_by < now:
+                    # Too late to beat the slowdown, so ``route``, for leaving
+                    # now, stays the one that is reported.
+                    worsening, unchecked = True, ""
                 else:
-                    seconds, has_traffic = later.seconds, has_traffic or later.has_traffic
-                    traffic = "Uses traffic predicted for that departure time, not live."
-            if not has_traffic:
-                traffic = "Traffic not confirmed: Mapbox may have no traffic data here."
-        return Trip(math.ceil(seconds / 60), route.meters / _METERS_PER_MILE, traffic, tuple(gaps))
+                    route, minutes = later, later_minutes
+                    traffic = f"Uses traffic predicted for leaving at {_clock(checked)}, not live."
+        if cycling:
+            traffic = "E-bike estimate, no traffic."
+        elif not route.has_traffic:
+            traffic = "Traffic not confirmed: Mapbox may have no traffic data here."
+        return Trip(
+            minutes,
+            route.meters / _METERS_PER_MILE,
+            traffic + unchecked,
+            tuple(gaps),
+            leave_by,
+            worsening,
+        )
 
     async def _route(
         self,
@@ -623,6 +656,10 @@ class CommuteDeparture:
 # --- settings ------------------------------------------------------------
 
 
+class _BadVanTime(ValueError):
+    """The van leaves at a time that can be skipped or happen twice."""
+
+
 @dataclass
 class _Reader:
     """Reads settings and remembers the first one that is wrong."""
@@ -639,6 +676,12 @@ class _Reader:
             return None
         try:
             return parse(value)
+        except _BadVanTime:
+            self.problem = self.problem or (
+                f"van time in {name} falls in the daylight-saving change window "
+                "(1:00 to 2:59 AM); pick another time"
+            )
+            return None
         except ValueError:
             # Never repeat the value: it may be a real address or token.
             self.problem = self.problem or f"{name} isn't {expected}"
@@ -671,6 +714,10 @@ def _parse_van(value: str) -> VanSchedule:
     first, last = date.fromisoformat(match[3]), date.fromisoformat(match[4])
     if last < first:
         raise ValueError
+    # 2:00-2:59 is skipped in March and 1:00-1:59 repeats in November.
+    # Refused on every date, which is simpler than checking each one.
+    if leaves.hour in (1, 2):
+        raise _BadVanTime
     return VanSchedule(weekdays, leaves, first, last)
 
 

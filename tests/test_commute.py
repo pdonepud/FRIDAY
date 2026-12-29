@@ -37,9 +37,11 @@ def pacific(day: int, hour: int, minute: int = 0, month: int = 1, second: int = 
 _SUNDAY = pacific(3, 12)
 
 
-def reply(minutes: float = 20, typical: bool = False, snapped=(3, 4), **fields) -> httpx.Response:
-    """A Directions reply for a 5-mile route."""
-    route = {"duration": minutes * 60, "distance": 8046.72, "legs": [{"steps": []}]}
+def reply(
+    minutes: float = 20, typical: bool = False, snapped=(3, 4), miles: float = 5, **fields
+) -> httpx.Response:
+    """A Directions reply."""
+    route = {"duration": minutes * 60, "distance": miles * 1609.344, "legs": [{"steps": []}]}
     if typical:
         route["legs"][0]["duration_typical"] = 60
     body = {"code": "Ok", "routes": [route], "waypoints": [{"distance": d} for d in snapped]}
@@ -317,6 +319,17 @@ async def test_work_without_a_time_asks_for_one():
     assert "Margin" not in content
 
 
+@pytest.mark.parametrize("day", ["tomorrow", "friday"])
+async def test_day_without_a_time_says_it_was_not_used(day):
+    content = await ask_ok({**WORK, "arrive_day": day})
+    assert content.startswith("STATUS: NO ARRIVAL TIME.")
+    assert f"{day.capitalize()} wasn't used: a day needs an arrival time too." in content
+
+
+async def test_no_day_and_no_time_has_no_note():
+    assert "wasn't used" not in await ask_ok(WORK)
+
+
 async def test_request_sends_longitude_first():
     mapbox = Mapbox()
     await ask_ok({"destination": "home", "origin": "work"}, mapbox)
@@ -392,7 +405,7 @@ async def test_ebike_factor_divides_the_time_and_rounds_up(factor, minutes, leav
 
 
 async def test_driving_asks_again_for_the_departure_time():
-    mapbox = Mapbox(reply(30, typical=True), reply(45.5, typical=True))
+    mapbox = Mapbox(reply(30, typical=True), reply(45.5, typical=True, miles=8))
     content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox, FRIDAY_EBIKE_SPEED_FACTOR="2")
     first, second = mapbox.requests
     assert "/mapbox/driving-traffic/" in first.url.path
@@ -400,9 +413,46 @@ async def test_driving_asks_again_for_the_departure_time():
     # 5:00 PM less 30 min and the 10 min buffer, in UTC.
     assert second.url.params["depart_at"] == "2027-01-04T00:20:00Z"
     assert "Leave by Sun Jan 3, 4:04 PM PST." in content
-    assert "46 min, 5.0 mi, driving. Uses traffic predicted for that departure time" in content
+    # Minutes and miles are both from the second route.
+    assert (
+        "46 min, 8.0 mi, driving. Uses traffic predicted for leaving at 4:20 PM, not live. "
+        "Traffic at the earlier leave-by time wasn't checked. Say so."
+    ) in content
     assert "Margin: 10 min driving buffer." in content
     assert "e-bike" not in content.lower()
+    assert len(mapbox.requests) == 2
+
+
+@pytest.mark.parametrize("later", [10, 30])
+async def test_checked_departure_is_kept_when_it_is_fast_enough(later):
+    """Leaving later than 4:20 might work too, but nobody checked."""
+    mapbox = Mapbox(reply(30, typical=True), reply(later, typical=True))
+    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
+    assert content.startswith("STATUS: ON TIME. Leave by Sun Jan 3, 4:20 PM PST.")
+    assert f"{later} min, 5.0 mi, driving. Uses traffic predicted for leaving at 4:20" in content
+    assert "wasn't checked" not in content
+    assert len(mapbox.requests) == 2
+
+
+async def test_leaving_now_uses_the_travel_time_now():
+    """30 min now but 70 later: the van can still be caught by leaving now."""
+    mapbox = Mapbox(reply(30, typical=True), reply(70, typical=True, miles=8))
+    content = await ask_ok({**CAMPUS, "mode": "driving"}, mapbox, now=pacific(5, 7, 5))
+    assert content.startswith(
+        "STATUS: LEAVE NOW. Traffic is predicted to be too slow later. "
+        "Leaving now arrives about Tue Jan 5, 7:35 AM PST, 25 min before."
+    )
+    assert "30 min, 5.0 mi, driving. Includes live traffic as of now." in content
+    assert "wasn't checked" not in content
+
+
+@pytest.mark.parametrize(("first", "second"), [(True, False), (False, True)])
+async def test_traffic_is_judged_by_the_route_that_is_used(first, second):
+    mapbox = Mapbox(reply(30, typical=first), reply(45, typical=second))
+    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
+    assert ("Traffic not confirmed" in content) is not second
+    assert ("Uses traffic predicted" in content) is second
+    assert "Traffic at the earlier leave-by time wasn't checked." in content
 
 
 async def test_driving_with_no_time_uses_live_traffic():
@@ -718,9 +768,22 @@ def test_wrong_setting_disables_the_tool_without_showing_it(capsys, name, value)
     assert not [part for part in ("SECRETVALUE", "77", "Foo", "0.49", "2.01") if part in shown]
 
 
+@pytest.mark.parametrize("leaves", ["01:00", "01:59", "02:00", "02:59"])
+def test_van_time_in_the_clock_change_window_is_refused(capsys, leaves):
+    env = {**ENV, "FRIDAY_CAMPUS_VAN": f"Tue,Thu {leaves} 2027-01-04..2027-03-12"}
+    assert ToolRegistry(commute_tools(env), env).names() == []
+    assert capsys.readouterr().out == (
+        "[tools] commute_departure is disabled — van time in FRIDAY_CAMPUS_VAN falls in the "
+        "daylight-saving change window (1:00 to 2:59 AM); pick another time\n"
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("FRIDAY_CAMPUS_VAN", "Sun 00:59 2027-01-04..2027-03-14"),
+        ("FRIDAY_CAMPUS_VAN", "Sun 03:00 2027-01-04..2027-03-14"),
+        ("FRIDAY_CAMPUS_VAN", "Sun 13:30 2027-01-04..2027-03-14"),
         ("FRIDAY_HOME_LOCATION", " 90 , -180 "),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "0.5"),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "2"),

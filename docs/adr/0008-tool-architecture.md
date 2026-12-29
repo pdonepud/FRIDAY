@@ -308,8 +308,8 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - **Campus van.** Campus means the van stop. Without an arrival time, the tool plans for the next departure in `FRIDAY_CAMPUS_VAN`, which holds days, time and a date range. Code decides whether the user is on time, must leave now or will miss it. The timetable is a setting, so every campus answer says it is not live.
 - **Days.** Claude isn't told the date, so code turns "today", "tomorrow" or a weekday into one. A weekday that is today means today until that time has passed, then next week.
 - **E-bike.** Mapbox has no e-bike profile, so cycling time is divided by `FRIDAY_EBIKE_SPEED_FACTOR` (default 1.0) and labelled as an estimate without traffic.
-- **Driving.** `driving-traffic` accepts `depart_at` but not `arrive_by`, so driving to an arrival time uses two requests at most.
-- **Invalid settings.** Any invalid setting prints a `[tools]` line that never shows the value, and leaves the tool unregistered. This replaces the WARNING in the 2026-12-20 entry.
+- **Driving.** `driving-traffic` accepts `depart_at` but not `arrive_by`, so driving to an arrival time uses two requests at most: travel time now, then a check of the departure that suggests. The checked departure is recommended if it is fast enough. If it is too slow, the leave-by time moves earlier and the result says its traffic was not checked.
+- **Invalid settings.** Any invalid setting prints a `[tools]` line that never shows the value, and leaves the tool unregistered. That includes a van time from 01:00 to 02:59, which a clock change can skip or repeat. This replaces the WARNING in the 2026-12-20 entry.
 - **Privacy.** The request path holds the user's coordinates, so everything after the Mapbox host is redacted from logs, not only the token.
 - **Free-text places** are a separate change (#151). Mapbox's Geocoding API documentation limits its results to use with a Mapbox map, and it has no business names, so that change starts by checking the terms of the Search Box API.
 
