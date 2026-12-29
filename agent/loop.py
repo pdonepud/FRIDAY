@@ -135,7 +135,7 @@ _TurnEvent = TextDelta | ToolStarted | ToolFinished | TurnEnd
 _CLASSIFIER_DRAIN_TIMEOUT_S: Final[float] = 3.0
 
 # --- Banners + stock messages -------------------------------------------
-_BANNER: str = "FRIDAY — Tier 1 baseline. Type to talk. Ctrl+C to exit."
+_BANNER: str = "FRIDAY — text mode. Type to talk. Ctrl+C to exit."
 _VOICE_BANNER: str = "FRIDAY — voice mode. Hold Right Alt to talk. Ctrl+C to exit."
 _MISSING_KEY: str = (
     "ANTHROPIC_API_KEY isn't set; see .env.example. Copy it to .env and add your key."

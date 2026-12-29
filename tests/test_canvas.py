@@ -155,6 +155,32 @@ async def test_only_assignments_are_listed():
 
 
 @pytest.mark.parametrize(
+    ("count", "skipped"),
+    [
+        (1, "1 feed entry of an unrecognised kind was not checked"),
+        (2, "2 feed entries of an unrecognised kind were not checked"),
+    ],
+)
+async def test_unrecognised_entries_are_not_an_empty_week(count, skipped):
+    office_hours = [
+        event(f"appointment-{n}", "Office hours [CSE 30]", "20261228") for n in range(count)
+    ]
+    content = await ask_ok(*office_hours)
+    assert content.startswith(f"INCOMPLETE: {skipped}. {_MISSING} Say so.")
+    assert content.endswith("\nNo recognised assignments in this window.")
+    assert "Nothing due" not in content
+    assert content.count("unrecognised kind") == 1
+
+
+async def test_unrecognised_and_unreadable_entries_are_both_reported():
+    content = await ask_ok(_UNFINISHED, event("appointment-5", "Office hours [A]", "20261228"))
+    assert content.startswith(
+        f"INCOMPLETE: {_UNREAD}; 1 feed entry of an unrecognised kind was not checked. {_MISSING}"
+    )
+    assert content.endswith("\nNo items found in the part that was read.")
+
+
+@pytest.mark.parametrize(
     ("summary", "title", "course"),
     [
         ("Lab [part 2] [CSE 30]", '"Lab [part 2]"', '"CSE 30"'),
