@@ -306,7 +306,7 @@ file at the repository root. `.env.example` is the template.
 | `FRIDAY_STOCKS_ENABLED` | Stock prices and headlines via `agent/tools/stocks.py` (Tier 5, optional) | None: set it to `1` |
 | `MAPBOX_TOKEN` | Travel times via `agent/tools/commute.py` (Tier 5, optional) | <https://console.mapbox.com/account/access-tokens/> |
 | `FRIDAY_HOME_LOCATION`, `FRIDAY_WORK_LOCATION`, `FRIDAY_CAMPUS_LOCATION` | Commute places as `lat,lon`. Home and one other are needed | Google Maps: right-click the spot, copy the coordinates |
-| `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00 2027-01-04..2027-03-12` |
+| `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00>09:00 2027-01-04..2027-03-12` (leaves > reaches Santa Cruz; `>09:00` is optional) |
 | `FRIDAY_COMMUTE_MODE`, `FRIDAY_EBIKE_SPEED_FACTOR` | `cycling` or `driving`; 0.5 to 2 (optional, default `cycling` and 1) | None |
 
 Setup:
@@ -331,10 +331,11 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   background, so it may not be ready for the first few seconds.
 - **Commute** answers "when should I leave for campus?" for home, work
   and campus. Cycling is an e-bike estimate without traffic; driving
-  uses Mapbox's traffic estimate, which may not be live. For campus it
-  plans for the next van in your settings, which is not live information
-  about the van. Each question sends the start and end coordinates to
-  Mapbox. They are kept out of logs and answers.
+  uses Mapbox's traffic estimate, which may not be live. Campus means
+  UCSC Santa Cruz: it plans the ride to the van stop for a van that gets
+  you there in time, or for the next van. Van times come from your
+  settings, not live information. Each question sends the start and end
+  coordinates to Mapbox. They are kept out of logs and answers.
 
 Voice mode interactions:
 

@@ -314,6 +314,8 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - **Privacy.** The request path holds the user's coordinates, so everything after the Mapbox host is redacted from logs, not only the token.
 - **Free-text places** are a separate change (#151). Mapbox's Geocoding API documentation limits its results to use with a Mapbox map, and it has no business names, so that change starts by checking the terms of the Search Box API.
 
+**2026-12-29 — Campus means Santa Cruz (#153):** `FRIDAY_CAMPUS_VAN` may include the time the van reaches Santa Cruz, on the same day. On a van day, a campus arrival time at or after the van's departure means arrival in Santa Cruz, and code picks the van or says none arrives in time. Earlier times, and days without a van, mean the Silicon Valley stop. This replaces "Campus means the van stop" in the 2026-12-28 entry.
+
 ## Open Questions (Not Blocking)
 
 - **Cross-turn tool opacity.** Decision 8 says the model never sees prior-turn tool scaffolding. If this bites during real use (model repeatedly re-fetches the same information, or asks the user something it just looked up), promote to a design where sanitized scaffolding is stored in the buffer. File a focused follow-up ADR at that point rather than lifting it inline.
