@@ -43,7 +43,7 @@ def reply(
     """A Directions reply."""
     route = {"duration": minutes * 60, "distance": miles * 1609.344, "legs": [{"steps": []}]}
     if typical:
-        route["legs"][0]["duration_typical"] = 60
+        route["duration_typical"] = route["legs"][0]["duration_typical"] = 60
     body = {"code": "Ok", "routes": [route], "waypoints": [{"distance": d} for d in snapped]}
     return httpx.Response(200, json=body | fields)
 
@@ -143,6 +143,34 @@ async def test_class_day_status(now, status):
     content = await ask_ok(CAMPUS, now=now)
     assert content.splitlines()[0] == f"STATUS: {status}"
     assert "is not a van day" not in content
+
+
+@pytest.mark.parametrize(
+    ("inp", "now", "minute"),
+    [
+        ({**WORK, "arrive_by": "08:11"}, pacific(5, 8, 0, second=40), "8:11"),
+        (CAMPUS, pacific(5, 7, 49, second=40), "8:00"),
+    ],
+)
+async def test_arrival_is_rounded_once(inp, now, minute):
+    """620 s from :40 is exactly on the minute, though it is "11 min"."""
+    route = {"duration": 620, "distance": 1609.344}
+    content = await ask_ok(inp, Mapbox(reply(routes=[route])), now=now)
+    assert content.startswith(
+        "STATUS: LEAVE NOW. The safety margin is already being used. "
+        f"Leaving now arrives about Tue Jan 5, {minute} AM PST, 0 min before."
+    )
+    assert "11 min, 1.0 mi" in content
+
+
+async def test_arrival_uses_the_ebike_time():
+    """1000 s at factor 1.6 is 625 s, so 12:00:35 becomes 12:11."""
+    route = {"duration": 1000, "distance": 1609.344}
+    now = pacific(3, 12, 0, second=35)
+    content = await ask_ok(
+        WORK, Mapbox(reply(routes=[route])), now=now, FRIDAY_EBIKE_SPEED_FACTOR="1.6"
+    )
+    assert "Leaving now arrives about Sun Jan 3, 12:11 PM PST." in content
 
 
 @pytest.mark.parametrize("now", [pacific(5, 8, 0), pacific(5, 13)])
@@ -415,7 +443,8 @@ async def test_driving_asks_again_for_the_departure_time():
     assert "Leave by Sun Jan 3, 4:04 PM PST." in content
     # Minutes and miles are both from the second route.
     assert (
-        "46 min, 8.0 mi, driving. Uses traffic predicted for leaving at 4:20 PM, not live. "
+        "46 min, 8.0 mi, driving. "
+        "Traffic estimate for leaving at 4:20 PM; live coverage is not confirmed. "
         "Traffic at the earlier leave-by time wasn't checked. Say so."
     ) in content
     assert "Margin: 10 min driving buffer." in content
@@ -429,7 +458,7 @@ async def test_checked_departure_is_kept_when_it_is_fast_enough(later):
     mapbox = Mapbox(reply(30, typical=True), reply(later, typical=True))
     content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
     assert content.startswith("STATUS: ON TIME. Leave by Sun Jan 3, 4:20 PM PST.")
-    assert f"{later} min, 5.0 mi, driving. Uses traffic predicted for leaving at 4:20" in content
+    assert f"{later} min, 5.0 mi, driving. Traffic estimate for leaving at 4:20 PM;" in content
     assert "wasn't checked" not in content
     assert len(mapbox.requests) == 2
 
@@ -439,26 +468,30 @@ async def test_leaving_now_uses_the_travel_time_now():
     mapbox = Mapbox(reply(30, typical=True), reply(70, typical=True, miles=8))
     content = await ask_ok({**CAMPUS, "mode": "driving"}, mapbox, now=pacific(5, 7, 5))
     assert content.startswith(
-        "STATUS: LEAVE NOW. Traffic is predicted to be too slow later. "
+        "STATUS: LEAVE NOW. Traffic is estimated to be too slow later. "
         "Leaving now arrives about Tue Jan 5, 7:35 AM PST, 25 min before."
     )
-    assert "30 min, 5.0 mi, driving. Includes live traffic as of now." in content
+    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
     assert "wasn't checked" not in content
 
 
-@pytest.mark.parametrize(("first", "second"), [(True, False), (False, True)])
-async def test_traffic_is_judged_by_the_route_that_is_used(first, second):
-    mapbox = Mapbox(reply(30, typical=first), reply(45, typical=second))
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
-    assert ("Traffic not confirmed" in content) is not second
-    assert ("Uses traffic predicted" in content) is second
-    assert "Traffic at the earlier leave-by time wasn't checked." in content
+@pytest.mark.parametrize("inp", [WORK, BY_FIVE])
+@pytest.mark.parametrize("typical", [True, False])
+async def test_driving_never_claims_live_traffic(inp, typical):
+    """``duration_typical`` is about typical conditions, so it proves nothing."""
+    content = await ask_ok({**inp, "mode": "driving"}, Mapbox(reply(30, typical=typical)))
+    assert "; live coverage is not confirmed." in content
+    assert content.lower().count("live") == 1
 
 
-async def test_driving_with_no_time_uses_live_traffic():
+def test_description_forbids_the_live_traffic_claim():
+    assert "never say they include live traffic" in CommuteDeparture.spec.description
+
+
+async def test_driving_with_no_time_asks_once_about_now():
     mapbox = Mapbox(reply(30, typical=True))
     content = await ask_ok({**WORK, "mode": "driving"}, mapbox)
-    assert "30 min, 5.0 mi, driving. Includes live traffic as of now." in content
+    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
     assert len(mapbox.requests) == 1
 
 
@@ -466,26 +499,47 @@ async def test_driving_when_it_is_time_to_go_never_asks_about_the_past():
     mapbox = Mapbox(reply(30, typical=True))
     content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox, now=pacific(3, 16, 25))
     assert content.startswith("STATUS: LEAVE NOW.")
-    assert "live traffic" in content
+    assert "estimate for leaving now" in content
     assert len(mapbox.requests) == 1
 
 
-@pytest.mark.parametrize("inp", [WORK, BY_FIVE])
-async def test_driving_without_traffic_data_says_so(inp):
-    content = await ask_ok({**inp, "mode": "driving"})
-    assert "Traffic not confirmed: Mapbox may have no traffic data here." in content
-    assert "live traffic" not in content
+@pytest.mark.parametrize(
+    ("first", "second", "warning"),
+    [
+        ((0, 0), (0, 2400), "work is 2400 m"),
+        ((0, 2400), (0, 0), "work is 2400 m"),
+        ((0, 800), (0, 2400), "work is 2400 m"),
+        ((900, 0), (), "home is 900 m"),
+    ],
+)
+async def test_either_route_can_show_a_wrong_location(first, second, warning):
+    mapbox = Mapbox(reply(30, snapped=first), reply(30, snapped=second))
+    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
+    assert content.startswith(f"INCOMPLETE: {warning} from the nearest road, so its location")
+    assert content.count("from the nearest road") == 1
+
+
+_HUGE = [10**400, 1e308]
 
 
 @pytest.mark.parametrize(
-    "failure", [httpx.Response(422), httpx.Response(429), httpx.ReadTimeout("x")], ids=str
+    "failure",
+    [
+        httpx.Response(422),
+        httpx.Response(429),
+        httpx.ReadTimeout("x"),
+        httpx.Response(200, text="<html>"),
+        *(reply(routes=[{"duration": huge, "distance": 1}]) for huge in _HUGE),
+        *(reply(routes=[{"duration": 1, "distance": huge}]) for huge in _HUGE),
+        *(reply(snapped=(0, huge)) for huge in _HUGE),
+    ],
 )
 async def test_failed_second_request_keeps_the_first_answer(failure):
     mapbox = Mapbox(reply(30, typical=True), failure)
     content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
     assert content.startswith("INCOMPLETE: traffic at departure time is unknown")
     assert "Leave by Sun Jan 3, 4:20 PM PST." in content
-    assert "Includes live traffic as of now." in content
+    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
 
 
 async def test_mode_for_one_request_beats_the_setting():
@@ -549,6 +603,11 @@ async def test_failures_are_errors_with_fixed_text(answer, content):
         reply(routes=[{"duration": "9", "distance": 1}]),
         reply(routes=[{"duration": True, "distance": 1}]),
         reply(routes=[{"duration": -1, "distance": 1}]),
+        *(reply(routes=[{"duration": huge, "distance": 1}]) for huge in _HUGE),
+        *(reply(routes=[{"duration": 1, "distance": huge}]) for huge in _HUGE),
+        *(reply(snapped=(0, huge)) for huge in _HUGE),
+        reply(minutes=24 * 60 + 1),
+        reply(snapped=("near", 0)),
         reply(code="Odd"),
         httpx.Response(200, text='{"code":"Ok","routes":[{"duration":NaN,"distance":1}]}'),
     ],

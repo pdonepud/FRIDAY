@@ -17,8 +17,9 @@ From its Directions documentation:
   the departure that suggests. If that one is too slow, the leave-by time
   is moved earlier and marked as not checked. There is no third request.
 * Where Mapbox has no traffic data, that profile quietly answers without
-  it. ``duration_typical`` is only sent with traffic, so without it the
-  result says traffic isn't confirmed.
+  it, and nothing in the reply says so. ``duration_typical`` describes
+  typical conditions, and congestion levels aren't marked live or typical.
+  So driving times are called estimates and never "live".
 * "No route" is sent with status 200.
 
 ## The campus van
@@ -90,6 +91,10 @@ _BOARDING_MIN: Final[int] = 5
 
 #: A place further than this from a road was probably typed wrong.
 _MAX_SNAP_M: Final[float] = 500.0
+#: Longer than any commute, and small enough for the time arithmetic.
+_MAX_TRIP_S: Final[float] = 24 * 3600.0
+#: Mapbox's own limit for a driving route.
+_MAX_TRIP_M: Final[float] = 10_000_000.0
 _METERS_PER_MILE: Final[float] = 1609.344
 
 _PLACE_ENV: Final[dict[str, str]] = {"home": HOME_ENV, "work": WORK_ENV, "campus": CAMPUS_ENV}
@@ -169,7 +174,6 @@ class Route:
 
     seconds: float
     meters: float
-    has_traffic: bool
     #: How far the start and the end were moved to reach a road.
     snapped: tuple[float, ...]
 
@@ -178,6 +182,9 @@ class Route:
 class Trip:
     """The route for leaving at ``leave_by``, or now if that has passed."""
 
+    #: Exact, for the arrival time.
+    seconds: float
+    #: Rounded up, for the leave-by time and for saying aloud.
     minutes: int
     miles: float
     traffic: str
@@ -208,7 +215,7 @@ class CommuteReport:
 
         Only meaningful when ``trip`` is the route for leaving now.
         """
-        at = self.retrieved_at + timedelta(minutes=self.trip.minutes)
+        at = self.retrieved_at + timedelta(seconds=self.trip.seconds)
         whole = at.replace(second=0, microsecond=0)
         return whole if whole == at else whole + timedelta(minutes=1)
 
@@ -324,11 +331,29 @@ def _minutes(seconds: float) -> int:
 # --- reading the reply ---------------------------------------------------
 
 
-def _number(value: object) -> float | None:
-    """Return a finite number that isn't negative, or ``None``."""
+def _number(value: object, limit: float) -> float:
+    """Return ``value`` if it is a number from 0 to ``limit``.
+
+    Compares before converting: ``float`` overflows on a huge integer, and
+    a comparison doesn't. It also refuses nan and infinity.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value) if math.isfinite(value) and value >= 0 else None
+        raise ValueError("not a number")
+    if not 0 <= value <= limit:
+        raise ValueError("out of range")
+    return float(value)
+
+
+def _far_from_road(places: tuple[str, ...], routes: list[Route]) -> list[str]:
+    """Warn about each place that any of ``routes`` had to move too far."""
+    gaps = []
+    for i, place in enumerate(places):
+        meters = max((r.snapped[i] for r in routes if i < len(r.snapped)), default=0.0)
+        if meters > _MAX_SNAP_M:
+            gaps.append(
+                f"{place} is {meters:.0f} m from the nearest road, so its location may be wrong"
+            )
+    return gaps
 
 
 def _parse_route(response: httpx.Response) -> Route:
@@ -354,15 +379,17 @@ def _parse_route(response: httpx.Response) -> Route:
                 "Mapbox found no road near one of the places. Its location in .env may be wrong."
             )
         route = body["routes"][0]
-        seconds, meters = _number(route["duration"]), _number(route["distance"])
-        if outcome != "Ok" or seconds is None or meters is None:
-            raise ValueError("no usable route")
-        legs = [route, *route.get("legs", [])]
-        has_traffic = any(_number(leg.get("duration_typical")) is not None for leg in legs)
-        snapped = tuple(_number(w.get("distance")) or 0.0 for w in body.get("waypoints", []))
+        if outcome != "Ok":
+            raise ValueError("unknown outcome")
+        seconds = _number(route["duration"], _MAX_TRIP_S)
+        meters = _number(route["distance"], _MAX_TRIP_M)
+        # The distance is optional in a waypoint.
+        snapped = tuple(
+            _number(point.get("distance", 0), _MAX_TRIP_M) for point in body.get("waypoints", [])
+        )
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise _Unusable("Mapbox sent a reply that couldn't be read.") from None
-    return Route(seconds, meters, has_traffic, snapped)
+    return Route(seconds, meters, snapped)
 
 
 # --- writing the result --------------------------------------------------
@@ -381,7 +408,7 @@ def _status(report: CommuteReport) -> str:
         spare = int((goal - arrival).total_seconds() // 60)
         why = "The safety margin is already being used."
         if report.trip.worsening:
-            why = "Traffic is predicted to be too slow later."
+            why = "Traffic is estimated to be too slow later."
         return (
             f"STATUS: LEAVE NOW. {why} Leaving now arrives "
             f"about {_moment(arrival)}, {spare} min before."
@@ -479,7 +506,8 @@ class CommuteDeparture:
             "trip takes. For campus, leave out arrive_by to plan for the next campus van. "
             "Only these three places are set up; other addresses aren't yet. "
             "Call it again for every question about leaving: earlier answers go out of date. "
-            "Use the leave-by time and status it gives; don't work them out yourself."
+            "Use the leave-by time and status it gives; don't work them out yourself. "
+            "Driving times are traffic estimates: never say they include live traffic."
         ),
         input_schema={
             "type": "object",
@@ -583,24 +611,25 @@ class CommuteDeparture:
     ) -> Trip:
         deadline = asyncio.get_running_loop().time() + _TOTAL_DEADLINE_S
         route = await self._route(origin, destination, mode, deadline)
-        gaps = [
-            f"{place} is {meters:.0f} m from the nearest road, so its location may be wrong"
-            for place, meters in zip((origin, destination), route.snapped, strict=False)
-            if meters > _MAX_SNAP_M
-        ]
+        routes, gaps = [route], []
         cycling = mode == "cycling"
-        minutes = _minutes(route.seconds / (self._settings.ebike_factor if cycling else 1))
+        seconds = route.seconds / (self._settings.ebike_factor if cycling else 1)
+        minutes = _minutes(seconds)
         # When to leave if the trip takes as long as it does now.
         checked = _leave_by(goal, minutes, mode)
         leave_by, worsening = checked, False
-        traffic, unchecked = "Includes live traffic as of now.", ""
+        when, unchecked = "now", ""
         if not cycling and checked is not None and checked > now + timedelta(minutes=1):
             try:
                 later = await self._route(origin, destination, mode, deadline, checked)
             except ToolError as exc:
                 _log.debug("second route failed: %s", type(exc).__name__)
-                gaps.append("traffic at departure time is unknown, so this uses traffic now")
+                gaps.append(
+                    "traffic at departure time is unknown, "
+                    "so this uses the estimate for leaving now"
+                )
             else:
+                routes.append(later)
                 later_minutes = _minutes(later.seconds)
                 if later_minutes > minutes:
                     leave_by = _leave_by(goal, later_minutes, mode)
@@ -610,17 +639,17 @@ class CommuteDeparture:
                     # now, stays the one that is reported.
                     worsening, unchecked = True, ""
                 else:
-                    route, minutes = later, later_minutes
-                    traffic = f"Uses traffic predicted for leaving at {_clock(checked)}, not live."
+                    route, seconds, minutes = later, later.seconds, later_minutes
+                    when = f"at {_clock(checked)}"
+        traffic = f"Traffic estimate for leaving {when}; live coverage is not confirmed."
         if cycling:
             traffic = "E-bike estimate, no traffic."
-        elif not route.has_traffic:
-            traffic = "Traffic not confirmed: Mapbox may have no traffic data here."
         return Trip(
+            seconds,
             minutes,
             route.meters / _METERS_PER_MILE,
             traffic + unchecked,
-            tuple(gaps),
+            (*_far_from_road((origin, destination), routes), *gaps),
             leave_by,
             worsening,
         )

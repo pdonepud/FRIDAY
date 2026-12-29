@@ -329,11 +329,12 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   time it is from and recent headlines, from Yahoo Finance. It can't trade
   or see any account, and it doesn't give advice. Its library loads in the
   background, so it may not be ready for the first few seconds.
-- **Commute** answers "when should I leave for campus?" for home, work and
-  campus. Cycling is an e-bike estimate without traffic; driving uses
-  Mapbox's traffic. For campus it plans for the next van in your settings,
-  which is not live information about the van. Each question sends the start
-  and end coordinates to Mapbox. They are kept out of logs and answers.
+- **Commute** answers "when should I leave for campus?" for home, work
+  and campus. Cycling is an e-bike estimate without traffic; driving
+  uses Mapbox's traffic estimate, which may not be live. For campus it
+  plans for the next van in your settings, which is not live information
+  about the van. Each question sends the start and end coordinates to
+  Mapbox. They are kept out of logs and answers.
 
 Voice mode interactions:
 
