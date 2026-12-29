@@ -364,7 +364,9 @@ async def test_text_mode_exits_zero_on_ctrl_c_at_prompt(monkeypatch, capsys):
     from agent.loop import run
 
     assert await run() == 0
-    assert "goodbye" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "FRIDAY — text mode. Type to talk. Ctrl+C to exit." in out.splitlines()
+    assert "goodbye" in out
 
 
 # --- T6 / T7: voice-mode startup key gate ------------------------------

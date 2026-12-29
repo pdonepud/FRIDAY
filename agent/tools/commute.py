@@ -112,6 +112,8 @@ _WEEKDAYS: Final[tuple[str, ...]] = (
 )
 _DAYS: Final[tuple[str, ...]] = ("today", "tomorrow", *_WEEKDAYS)
 _VAN_STOP: Final[str] = "the Silicon Valley van stop"
+#: Starts its own line, because the model dropped this from inside STATUS (#157).
+_ANYWAY: Final[str] = "IF THEY STILL WANT THIS VAN:"
 _NO_SCHEDULE: Final[str] = f"No van schedule set ({VAN_ENV})."
 
 #: Public tokens only. A secret one (``sk.``) can carry account privileges.
@@ -476,16 +478,14 @@ def _status(report: CommuteReport) -> str:
         )
     if report.retrieved_at <= leave_by:
         if no_van:
-            return (
-                f"STATUS: NO VAN IN TIME. {no_van} To take it anyway, leave by {_moment(leave_by)}."
-            )
+            return f"STATUS: NO VAN IN TIME. {no_van}\n{_ANYWAY} leave by {_moment(leave_by)}."
         return f"STATUS: ON TIME. Leave by {_moment(leave_by)}."
     if report.arrival <= goal.at:
         spare = int((goal.at - report.arrival).total_seconds() // 60)
         why = "The safety margin is already being used."
         if report.trip.worsening:
             why = "Traffic is estimated to be too slow later."
-        head = f"NO VAN IN TIME. {no_van} To take it anyway, leave now." if no_van else "LEAVE NOW."
+        head = f"NO VAN IN TIME. {no_van}\n{_ANYWAY} leave now." if no_van else "LEAVE NOW."
         return f"STATUS: {head} {why} {arriving}, {spare} min before."
     if not goal.is_van:
         return f"STATUS: TOO LATE. {arriving}."
@@ -604,6 +604,8 @@ class CommuteDeparture:
             "van stop, then the campus van. 'Be on campus by 9' means in Santa Cruz by 9: pass "
             "arrive_by 09:00 unchanged and the tool picks the van. Leave out arrive_by to plan "
             "for the next van. "
+            "When STATUS is NO VAN IN TIME, tell the user both that no van arrives in time and, "
+            "if the result gives one, the leave-by time for the van anyway. "
             "Only these three places are set up; other addresses aren't yet. "
             "Call it again for every question about leaving: earlier answers go out of date. "
             "Use the leave-by time and status it gives; don't work them out yourself. "

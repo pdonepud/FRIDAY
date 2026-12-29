@@ -214,7 +214,7 @@ _VAN_LEG = (
     "arrives Santa Cruz about 9:00 AM — from your settings, not live."
 )
 _AT_STOP = "This is for arriving at the Silicon Valley van stop, not Santa Cruz."
-_LATE = "STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, after 8:30 AM. "
+_LATE = "STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, after 8:30 AM."
 
 
 def by(clock: str, day: str = "tuesday") -> dict[str, str]:
@@ -248,9 +248,10 @@ async def test_van_that_arrives_in_time(clock):
 )
 async def test_van_that_arrives_too_late(clock, said):
     content = await ask_ok(by(clock), **ARRIVES)
-    assert content.splitlines()[:3] == [
-        f"STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, after {said} "
-        "AM. To take it anyway, leave by Tue Jan 5, 7:30 AM PST.",
+    assert content.splitlines()[:4] == [
+        "STATUS: NO VAN IN TIME. The 8:00 AM van reaches Santa Cruz about 9:00 AM, "
+        f"after {said} AM.",
+        "IF THEY STILL WANT THIS VAN: leave by Tue Jan 5, 7:30 AM PST.",
         f"Needed in Santa Cruz by: Tue Jan 5, {said} AM PST.",
         _VAN_LEG,
     ]
@@ -261,19 +262,19 @@ async def test_van_that_arrives_too_late(clock, said):
     [
         (
             pacific(5, 7, 35),
-            "To take it anyway, leave now. The safety margin is already being used. "
+            "\nIF THEY STILL WANT THIS VAN: leave now. The safety margin is already being used. "
             "Leaving now arrives at the van stop about Tue Jan 5, 7:55 AM PST, 5 min before.",
         ),
         (
             pacific(5, 7, 50),
-            "You will miss that van too. Leaving now arrives at the van stop about "
+            " You will miss that van too. Leaving now arrives at the van stop about "
             "Tue Jan 5, 8:10 AM PST. The next van after it is Thu Jan 7, 8:00 AM PST.",
         ),
     ],
 )
 async def test_too_late_a_van_when_it_is_time_to_go(now, advice):
     content = await ask_ok(by("08:30"), now=now, **ARRIVES)
-    assert content.splitlines()[0] == _LATE + advice
+    assert content.startswith(f"{_LATE}{advice}\n")
 
 
 @pytest.mark.parametrize("env", [{}, ARRIVES])
@@ -317,6 +318,7 @@ async def test_van_that_already_left_is_not_swapped_for_another_day(env, now, la
         f"Needed in Santa Cruz by: {day}, 10:00 AM PST.",
     ]
     assert "eave by" not in content
+    assert "STILL WANT" not in content
 
 
 async def test_day_without_a_van_means_the_stop():
@@ -352,6 +354,13 @@ def test_description_says_campus_is_santa_cruz():
     assert "campus is the trip to UCSC Santa Cruz" in spec.description
     assert "pass arrive_by 09:00 unchanged" in spec.description
     assert "Santa Cruz" in spec.input_schema["properties"]["arrive_by"]["description"]
+
+
+def test_description_asks_for_both_halves_of_no_van_in_time():
+    assert (
+        "When STATUS is NO VAN IN TIME, tell the user both that no van arrives in time and, "
+        "if the result gives one, the leave-by time for the van anyway."
+    ) in CommuteDeparture.spec.description
 
 
 @pytest.mark.parametrize(

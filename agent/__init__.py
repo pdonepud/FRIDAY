@@ -1,4 +1,4 @@
-"""FRIDAY agent package — Tier 1 baseline conversation loop.
+"""FRIDAY agent package — voice and text assistant with memory and tools.
 
 See AGENT.md at the repo root for product spec.
 """
