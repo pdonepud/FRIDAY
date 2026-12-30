@@ -55,6 +55,7 @@ def spot(
         "state": "California",
         "state_code": "CA",
         "city": city,
+        "postcode": "95000",
         "housenumber": number,
         "street": street,
         "formatted": f"{name}, {where}" if name else where,
@@ -222,6 +223,55 @@ async def test_invented_house_number_is_refused_and_not_offered(name):
         spot(address="Oak Street", kind="street", confidence=0.5),
     )
     result = await ask(services, "99999 Oak Street, Springfield")
+    assert result.is_error
+    assert result.content == _NOT_CONFIRMED
+    assert services.routes == []
+
+
+@pytest.mark.parametrize("end", ["Shelbyville", "Shelbyville, CA 95000, United States"])
+async def test_named_city_beats_a_nearer_twin(end):
+    """The right one is over 50 miles away, the wrong one is around the corner."""
+    services = Services(spot(kind="building"), spot(kind="building", city="Shelbyville", north=1))
+    result = await ask(services, f"500 Oak St, {end}")
+    assert "STATUS: ON TIME." in result.content
+    assert '"500 Oak Street, Shelbyville, CA 95000"' in result.content
+    assert services.routes[0].url.path.endswith("/-20.111111,10.111111;-20.111111,11.111111")
+
+
+@pytest.mark.parametrize("end", ["Shelbyville", "Springfield, CA 95001", "Springfield, NV"])
+async def test_real_address_in_another_city_is_offered(end):
+    services = Services(spot(kind="building"), spot(address="502 Oak Street", kind="building"))
+    session = Session(services)
+    result = await session.ask(f"500 Oak St, {end}")
+    assert not result.is_error
+    assert result.content.startswith(_ASK)
+    assert listed(result.content) == ['- "500 Oak Street, Springfield, CA 95000", 0.7 mi from home']
+    assert services.routes == []
+
+    chosen = await session.ask("500 Oak Street, Springfield, CA 95000")
+    assert "STATUS: ON TIME." in chosen.content
+    assert len(services.searches) == 1
+
+
+@pytest.mark.parametrize("name", [None, "Philz Coffee"])
+async def test_city_in_the_street_name_does_not_count(name):
+    services = Services(spot(name, "200 East Santa Clara Street", city="San Jose"))
+    result = await ask(services, f"{name or '200 E Santa Clara St'}, Santa Clara")
+    assert result.content.startswith(_ASK)
+    assert "San Jose" in listed(result.content)[0]
+    assert services.routes == []
+
+
+async def test_business_with_its_whole_address():
+    services = Services(spot("Target"), spot("Target", "9 Elm Street", north=0.02))
+    result = await ask(services, "Target, 9 Elm St, Springfield")
+    assert "STATUS: ON TIME." in result.content
+    assert "9 Elm Street" in result.content
+
+
+async def test_invented_house_number_in_another_city_is_refused():
+    services = Services(spot(address="99999 Oak Street", kind="building", confidence=0.5))
+    result = await ask(services, "99999 Oak Street, Shelbyville")
     assert result.is_error
     assert result.content == _NOT_CONFIRMED
     assert services.routes == []

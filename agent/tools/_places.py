@@ -9,8 +9,9 @@ map, and FRIDAY has none.
 ``rank.confidence`` decides, never ``match_type``: a house number that
 doesn't exist comes back as a "full_match" with confidence 0.5. The reverse
 happens too, and a correct airport can score 0. So a result is accepted only
-with a high confidence *and* the right name or address. Anything else is a
-question for the user, and no travel time is worked out.
+with a high confidence *and* the right name or address, city included if one
+was given. Anything else is a question for the user, and no travel time is
+worked out.
 
 The last list of candidates is kept, in this process only, so that the
 user's choice can be used without a search that would score it low again.
@@ -110,8 +111,10 @@ _SHORT: Final[dict[str, str]] = {
     "ninth": "9th",
     "tenth": "10th",
 }
-#: Words that may stand between a name and its city.
-_FILLER: Final[frozenset[str]] = frozenset({"in", "at", "on", "the", "us", "usa"})
+#: Words around a city that say nothing about which place is meant.
+_FILLER: Final[frozenset[str]] = frozenset(
+    {"in", "at", "on", "the", "us", "usa", "united", "states", "of", "america"}
+)
 
 
 class PlaceError(ToolError):
@@ -133,8 +136,8 @@ class Place:
     name: str
     number: str
     street: str
-    #: Normalised words of the whole address, with the state's name and code.
-    words: frozenset[str]
+    #: Normalised words of the city, the state's name and code, and the ZIP.
+    area: frozenset[str]
     kind: str
     confidence: float
     location: Location = field(repr=False)
@@ -175,6 +178,17 @@ def _is_address(query: list[str], place: Place) -> bool:
     return query[: len(number) + len(street)] == number + street
 
 
+def _is_there(where: list[str], place: Place) -> bool:
+    """Whether ``where``, such as an address or only a city, fits ``place``.
+
+    Other words must be in its city, state or ZIP. A street name doesn't
+    count: East Santa Clara Street is in San Jose.
+    """
+    if _is_address(where, place):
+        where = where[len(_words(place.number)) + len(_words(place.street)) :]
+    return set(where) <= place.area | _FILLER
+
+
 def _is_named(query: list[str], place: Place) -> bool:
     """Whether ``query`` is the name of ``place``, perhaps with where it is.
 
@@ -190,7 +204,7 @@ def _is_named(query: list[str], place: Place) -> bool:
         query = query[1:]
     if not name or query[: len(name)] != name:
         return False
-    return set(query[len(name) :]) <= place.words | _FILLER
+    return _is_there(query[len(name) :], place)
 
 
 # --- choosing ------------------------------------------------------------
@@ -217,21 +231,29 @@ def _distinct(places: Sequence[Place], *, by_name: bool) -> list[Place]:
     return kept
 
 
+def _sure(places: Sequence[Place]) -> list[Place]:
+    """Keep the real places. A street has no one point to travel to."""
+    return [p for p in places if p.confidence >= _MIN_CONFIDENCE and p.kind != "street"]
+
+
 def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
     """Return the one place ``text`` means, or up to five to ask about."""
     query = _words(_UNIT.sub(" ", text))
     places = sorted(places, key=lambda place: place.meters)
     addressed = [place for place in places if _is_address(query, place)]
     named = [place for place in places if _is_named(query, place)]
-    for matches, by_name in ((addressed, False), (named, True)):
-        # A street has no one point to travel to, so it is never accepted.
-        sure = [p for p in matches if p.confidence >= _MIN_CONFIDENCE and p.kind != "street"]
-        sure = _distinct(sure, by_name=by_name)
+    there = [place for place in addressed if _is_there(query, place)]
+    for matches, by_name in ((there, False), (named, True)):
+        sure = _distinct(_sure(matches), by_name=by_name)
         sure = [place for place in sure if place.meters <= _NEARBY_M] or sure
         if len(sure) == 1:
             return sure[0]
         if sure:
             return tuple(sure[:_MAX_CANDIDATES])
+    if elsewhere := _distinct(_sure(addressed), by_name=False):
+        # The address exists, but not in the city that was named. Datasets
+        # disagree about city lines, so the user decides.
+        return tuple(elsewhere[:_MAX_CANDIDATES])
     if query and query[0][0].isdigit() and not named:
         # Offering the nearest guesses would repeat an invented house number.
         raise PlaceError(
@@ -269,13 +291,13 @@ def _to_place(result: dict[str, Any], near: Location) -> Place:
         raise ValueError("no address")
     location = Location(_number(result["lat"], -90, 90), _number(result["lon"], -180, 180))
     kind = _text(result, "result_type")
-    where = " ".join([address, _text(result, "state"), _text(result, "state_code")])
+    area = " ".join(_text(result, key) for key in ("city", "state", "state_code", "postcode"))
     return Place(
         label=label,
         name=_text(result, "name") or (_text(result, "street") if kind == "street" else ""),
         number=_text(result, "housenumber"),
         street=_text(result, "street"),
-        words=frozenset(_words(where)),
+        area=frozenset(_words(area)),
         kind=kind,
         confidence=_number(result["rank"].get("confidence", 0), 0, 1),
         location=location,

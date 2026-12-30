@@ -116,7 +116,7 @@ file at the repository root. `.env.example` is the template.
 | `MAPBOX_TOKEN` | Travel times via `agent/tools/commute.py` (Tier 5, optional) | <https://console.mapbox.com/account/access-tokens/> |
 | `FRIDAY_HOME_LOCATION`, `FRIDAY_WORK_LOCATION`, `FRIDAY_CAMPUS_LOCATION` | Commute places as `lat,lon`. Home and one other are needed | Google Maps: right-click the spot, copy the coordinates |
 | `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00>09:00 2027-01-04..2027-03-12` (leaves > reaches Santa Cruz; `>09:00` is optional) |
-| `GEOAPIFY_API_KEY` | Commute to any US place or address, via `agent/tools/_places.py` (Tier 5, optional) | <https://myprojects.geoapify.com/> |
+| `GEOAPIFY_API_KEY` | Commute to a named place or street address in the US, via `agent/tools/_places.py` (Tier 5, optional) | <https://myprojects.geoapify.com/> |
 | `FRIDAY_COMMUTE_MODE`, `FRIDAY_EBIKE_SPEED_FACTOR` | `cycling` or `driving`; 0.5 to 2 (optional, default `cycling` and 1) | None |
 
 Setup:
@@ -146,14 +146,15 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   you there in time, or for the next van. Van times come from your
   settings, not live information. Each question sends the start and end
   coordinates to Mapbox. They are kept out of logs and answers.
-- **Commute to other places** needs `GEOAPIFY_API_KEY`. Name any US place or
-  address: "when should I leave for Levi's Stadium by 5?" or "the Trader
-  Joe's near work". FRIDAY repeats the name and address it matched. If
-  several places fit, or it isn't sure, it asks which one before giving a
-  time. Each lookup sends the place text and the coordinates of home, work or
-  campus to Geoapify, and the place it finds to Mapbox. The choices it offers
-  are kept in memory for ten minutes and never saved, but its spoken answers
-  are part of the saved conversation.
+- **Commute to other places** needs `GEOAPIFY_API_KEY`. Name a place or give
+  a street address in the US, not only a city: "when should I leave for
+  Levi's Stadium by 5?" or "the Trader Joe's near work". FRIDAY repeats the
+  name and address it matched. If several places fit, or it isn't sure, it
+  asks which one before giving a time. An address it can't confirm is
+  refused, with no choices offered. Each lookup sends the place text and the
+  coordinates of home, work or campus to Geoapify, and the place it finds to
+  Mapbox. The choices it offers are kept in memory for ten minutes and never
+  saved, but its spoken answers are part of the saved conversation.
 
 Place search is [Powered by Geoapify](https://www.geoapify.com/), with data
 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
