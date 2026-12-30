@@ -153,9 +153,9 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   asks which one before giving a time. An address it can't confirm is
   refused, with no choices offered. Each lookup sends the place text and the
   coordinates of home, work or campus to Geoapify, and the place it finds to
-  Mapbox. The choices it offers can be used for ten minutes, and that list is
-  not saved. The conversation is, including any place names and addresses
-  that you or FRIDAY say in it.
+  Mapbox. The choices it offers can be used for ten minutes, or until the next
+  search, and that list is not saved. The conversation is, including any
+  place names and addresses that you or FRIDAY say in it.
 
 Place search is [Powered by Geoapify](https://www.geoapify.com/), with data
 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright).

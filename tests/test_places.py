@@ -407,6 +407,106 @@ async def test_unit_before_an_invented_house_number_is_refused():
     assert result.content == _NOT_CONFIRMED
 
 
+_TARGET_SF = spot("Target San Francisco", city="South San Francisco")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Target, San Francisco",
+        "The Target, San Francisco, CA",
+        "Target in San Francisco",
+        "Target at San Francisco",
+    ],
+)
+async def test_city_is_checked_even_if_the_name_contains_it(query):
+    services = Services(_TARGET_SF)
+    result = await ask(services, query)
+    assert result.content.startswith(_ASK)
+    assert "South San Francisco" in listed(result.content)[0]
+    assert services.routes == []
+
+    right = spot("Target", city="San Francisco", north=0.1)
+    result = await ask(Services(_TARGET_SF, right), query)
+    assert "STATUS: ON TIME." in result.content
+    assert '"Target, 500 Oak Street, San Francisco, CA 95000"' in result.content
+
+
+@pytest.mark.parametrize(
+    ("query", "name", "city"),
+    [
+        ("Target San Francisco", "Target San Francisco", "South San Francisco"),
+        ("Target, San Francisco", "Target San Francisco", "San Francisco"),
+        ("Smith, Jones & Co, Springfield", "Smith, Jones & Co", "Springfield"),
+        ("The Smith, Jones & Co", "The Smith, Jones & Co", "Springfield"),
+        ("The Shops at Tanforan", "The Shops at Tanforan", "San Bruno"),
+    ],
+)
+async def test_exact_name_is_accepted(query, name, city):
+    result = await ask(Services(spot(name, city=city)), query)
+    assert "STATUS: ON TIME." in result.content
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("Target at 99999 Oak Street", "Target"),
+        ("Target at 99999 Oak Street", None),
+        ("Target, 99999 Oak Street, Springfield", "Target"),
+        ("Target 99999 Oak Street", "Target"),
+        ("Target 99999 Oak Street", "Target 99999 Oak Street"),
+        ("7-Eleven at 99999 Oak Street", "7-Eleven"),
+        ("Fire Station #5 at 99999 Oak Street", "Fire Station #5"),
+    ],
+)
+async def test_invented_house_number_after_a_name_is_refused(query, name):
+    fake = spot(name, "99999 Oak Street", confidence=0.5)
+    services = Services(fake)
+    result = await ask(services, query)
+    assert result.is_error
+    assert result.content == _NOT_CONFIRMED
+    assert services.routes == []
+
+
+@pytest.mark.parametrize(
+    "query", ["Target at 99999 Oak Street", "Target 99999 Oak Street", "Target, 99999 Oak"]
+)
+async def test_real_branches_are_not_offered_for_an_invented_address(query):
+    result = await ask(Services(spot("Target"), spot("Target", "9 Elm Street")), query)
+    assert result.is_error
+    assert result.content == _NOT_CONFIRMED
+
+
+async def test_real_address_under_another_name_is_offered_alone():
+    services = Services(spot("Target"), spot("Walmart", "9 Elm Street", north=0.02))
+    result = await ask(services, "Target at 9 Elm Street")
+    assert result.content.startswith(_ASK)
+    [line] = listed(result.content)
+    assert "Walmart, 9 Elm Street" in line
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("7-Eleven", "7-Eleven"),
+        ("7-Eleven, Springfield", "7-Eleven"),
+        ("Fire Station #5", "Fire Station #5"),
+        ("Fire Station 5, Springfield", "Fire Station #5"),
+        ("Theater at 5 Points", "Theater at 5 Points"),
+    ],
+)
+@pytest.mark.parametrize("confidence", [1, 0.5])
+async def test_number_in_a_name_is_not_an_address(query, name, confidence):
+    result = await ask(Services(spot(name, confidence=confidence)), query)
+    assert not result.is_error
+    assert result.content.startswith(_ASK if confidence < 1 else "STATUS: ON TIME.")
+
+
+async def test_number_that_starts_no_address_still_asks():
+    result = await ask(Services(spot("Harbor Pier")), "Pier 39 Harbor")
+    assert result.content.startswith(_ASK)
+
+
 async def test_business_with_its_whole_address():
     services = Services(spot("Target"), spot("Target", "9 Elm Street", north=0.02))
     result = await ask(services, "Target, 9 Elm St, Springfield")
@@ -612,7 +712,11 @@ async def test_candidates_expire_after_ten_minutes(minutes, searches):
     session.now += timedelta(minutes=minutes)
     result = await session.ask(_LABEL)
     assert len(services.searches) == searches
-    assert result.content.startswith("STATUS: ON TIME." if searches == 1 else _ASK)
+    if searches == 1:
+        assert result.content.startswith("STATUS: ON TIME.")
+    else:
+        # The label gives an address, which this place's low score can't confirm.
+        assert result.content == _NOT_CONFIRMED
 
 
 @pytest.mark.parametrize("then", [[spot("Target")], []], ids=["found", "nothing"])

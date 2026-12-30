@@ -116,6 +116,9 @@ _SHORT: Final[dict[str, str]] = {
     "ninth": "9th",
     "tenth": "10th",
 }
+_STREET_TYPES: Final[frozenset[str]] = frozenset(
+    "st ave blvd rd dr ln ct pl pkwy hwy expy cir ter sq way".split()
+)
 #: May end an address. The longer one is tried first.
 _COUNTRY: Final[tuple[list[str], ...]] = (
     ["united", "states", "of", "america"],
@@ -226,26 +229,65 @@ def _is_there(where: list[str], place: Place) -> bool:
     return " ".join(where) in place.areas
 
 
-def _is_named(query: list[str], place: Place) -> bool:
-    """Whether ``query`` is the name of ``place``, perhaps with where it is.
+def _flat(tokens: Sequence[str]) -> list[str]:
+    """Return the words of ``tokens``, those of the units included."""
+    return " ".join(tokens).replace("#", "").split()
 
-    A building can be named after its own address. That counts as an address,
-    or an invented house number would be offered back as a name.
-    """
-    if _after_address(query, place) is not None:
-        return False
-    name = _words(place.name)
-    if name[:1] == ["the"]:
-        name = name[1:]
-    if query[:1] == ["the"]:
-        query = query[1:]
+
+def _commas(text: str) -> set[int]:
+    """Return how many words come before each comma."""
+    return {len(_words(text[: comma.start()])) for comma in re.finditer("[,\uff0c]", text)}
+
+
+def _is_named(text: str, place: Place) -> bool:
+    """Whether ``text`` is the name of ``place``, perhaps with where it is."""
+    query, name = _tokens(text), _words(place.name)
     if not name:
         return False
+    commas, own = _commas(text), _commas(place.name)
+    if query[:1] == ["the"]:
+        query, commas = query[1:], {count - 1 for count in commas}
+    if name[:1] == ["the"]:
+        name, own = name[1:], {count - 1 for count in own}
     for end in range(1, len(query) + 1):
         # A number in the question must be in the name too.
-        if " ".join(query[:end]).replace("#", "").split() == name:
+        if _flat(query[:end]) == name:
+            # "Target, San Francisco" names a city, even if a place in another
+            # city is called "Target San Francisco".
+            inside = [count for count in commas - own if 0 < count < len(name)]
+            if inside and not _is_there(_flat(query)[min(inside) :], place):
+                return False
             return _is_there(query[end:], place)
     return False
+
+
+def _has_street(words: Sequence[str]) -> bool:
+    """Whether ``words``, which start with a number, go on like a street."""
+    return not _STREET_TYPES.isdisjoint(words[2:6])
+
+
+def _address_at(text: str, places: Sequence[Place]) -> int | None:
+    """Return the token where ``text`` gives a house number and street, if it does.
+
+    The address can follow a name, as in "Target at 500 Oak St". Numbers that
+    belong to a name (7-Eleven, Fire Station 5) and ZIPs don't count.
+    """
+    query, commas = _tokens(text), _commas(text)
+    for i, token in enumerate(query):
+        if not re.fullmatch(r"\d+[a-z]?", token):
+            continue
+        if any(_after_address(query[i:], place) is not None for place in places):
+            return i
+        if any(_is_there(query[i + 1 :], place) for place in places):
+            continue  # a ZIP, or a number that ends a name
+        before = _flat(query[: i + 1])
+        names = [_words(place.name) for place in places]
+        if any(n[: len(before)] == before and not _has_street(n[len(before) - 1 :]) for n in names):
+            continue
+        introduced = i == 0 or query[i - 1] in ("at", "in", "on") or len(before) - 1 in commas
+        if introduced or _has_street(query[i:]):
+            return i
+    return None
 
 
 # --- choosing ------------------------------------------------------------
@@ -282,7 +324,7 @@ def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
     query = _tokens(text)
     places = sorted(places, key=lambda place: place.meters)
     addressed = [place for place in places if _after_address(query, place) is not None]
-    named = [place for place in places if _is_named(query, place)]
+    named = [place for place in places if _is_named(text, place)]
     there = [place for place in addressed if _is_there(query, place)]
     for matches, by_name in ((there, False), (named, True)):
         sure = _distinct(_sure(matches), by_name=by_name)
@@ -291,12 +333,15 @@ def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
             return sure[0]
         if sure:
             return tuple(sure[:_MAX_CANDIDATES])
-    if elsewhere := _distinct(_sure(addressed), by_name=False):
-        # The address exists, but not in the city that was named. Datasets
-        # disagree about city lines, so the user decides.
-        return tuple(elsewhere[:_MAX_CANDIDATES])
+    start = _address_at(text, places)
+    if start is not None:
+        real = [p for p in _sure(places) if _after_address(query[start:], p) is not None]
+        if real:
+            # The address exists, but not under the name or city that was
+            # given. Datasets disagree about both, so the user decides.
+            return tuple(_distinct(real, by_name=False)[:_MAX_CANDIDATES])
     first = next((token for token in query if not token.startswith("#")), "")
-    if first[:1].isdigit() and not named:
+    if start is not None or (first[:1].isdigit() and not named):
         # Offering the nearest guesses would repeat an invented house number.
         raise PlaceError(
             "Geoapify couldn't confirm that address, so there is no leave-by time. "
