@@ -2,7 +2,7 @@
 
 **Status:** Proposed
 **Date:** 2026-12-30
-**Supersedes / refines:** refines AGENT.md §Proactive behavior and §Runtime location; refines ADR-0006 (one SQL module per store, instead of one in total); builds on ADR-0008 and ADR-0009 without changing their limits
+**Supersedes / refines:** amends AGENT.md §Proactive behavior (quiet hours); refines AGENT.md §Runtime location; refines ADR-0006 (one SQL module per store, instead of one in total); builds on ADR-0008 and ADR-0009 without changing their limits
 
 ## Context
 
@@ -63,15 +63,16 @@ Urgent means only that the notice may be announced without waiting for the user.
 | Morning briefing | spoken when idle | printed before the next prompt |
 | Everything else | spoken after the user's next turn | printed before the next prompt |
 
-- **Quiet hours.** Nothing is announced, urgent or not. It waits until they end. They are 10 PM to 7 AM unless a setting changes them. There is one exception: the briefing on a van day, which has to come before the trip.
-- **Away.** If the user doesn't seem to be at the laptop, notices wait until they are back. If FRIDAY can't tell, she treats them as present.
+- **Quiet hours.** Nothing is announced, urgent or not. It waits until they end. They are 10 PM to 7 AM unless a setting changes them. There is one exception: the briefing on a van day, which has to come before the trip. It amends the quiet-hours rule in AGENT.md.
+- **Away.** If the user doesn't seem to be at the laptop, notices wait until they are back. "Back" means activity at the laptop again, not a spoken turn. Waiting notices then follow the table, so only an urgent reminder or the briefing is spoken without a turn. If she can't tell, she treats the user as present.
 - **Mute.** A setting turns spoken notices off for good. "Mute for now", through the notices tool, turns them off until the user unmutes or FRIDAY restarts, and is not saved. "Unmute" doesn't override the setting. While muted, notices are printed instead, at the times above. Jobs keep running.
 
 **5. A notice is never silently lost, is announced once, and can be dismissed.**
 
 - A notice is held, then announced, then dismissed or expired. It is marked as announced only after it has been spoken or printed. A crash before that may repeat it, which is better than losing it.
 - An interrupted notice counts as announced. It stays listed until it is dismissed or expires.
-- If a deadline passes before its reminder could be announced, the user is told on return that it has passed.
+- If a deadline passes before its reminder could be announced, the reminder becomes a notice that the deadline has passed. It is delivered like "Everything else" in Decision 4.
+- A notice that has not been announced never expires and is never cleaned up. The one exception is a briefing that is no longer useful, which stays listed as missed.
 - The same deadline is not announced twice by the same job. A deadline that moves counts as a new one. This relies on an ID from the source, not on the title.
 - The user can list, dismiss and restore notices by asking, and from the command line. Dismissing hides a notice and deletes nothing, so it needs no confirmation under Tier 7. Dismissing a reminder silences that deadline.
 
@@ -99,7 +100,8 @@ The user can ask about a notice in an ordinary turn. Notices are not added to th
 - A Canvas notice keeps only what it needs: title, course, due time and source ID. It never keeps the feed URL.
 - Travel times and leave-by times are not stored, and neither is a schedule from which one could be worked out. This holds whichever routing provider is used (#161). They are fetched again when needed.
 - Coordinates, addresses, tokens and keys never appear in job state, notices or logs.
-- Text from a source is cleaned of control characters before it is printed. Old runs and notices are removed after a fixed time.
+- Text from a source is cleaned of control characters before it is printed.
+- Finished runs, and notices that were dismissed, expired or missed, are removed after 30 days. Notices still waiting to be announced are kept.
 
 **10. Shutdown keeps its guarantees.**
 
@@ -110,7 +112,7 @@ The user can ask about a notice in an ordinary turn. Notices are not added to th
 
 **11. Tier 6 has two jobs.**
 
-- **Due-soon reminder.** One per Canvas deadline, 4 hours before it. If that time falls in quiet hours, the reminder comes just before they start. Canvas sends most deadlines as 11:59 PM, so a plain "24 hours before" would land in quiet hours nearly every time. The feed has no submission status, so every reminder says that FRIDAY can't see whether the work was handed in.
+- **Due-soon reminder.** One per Canvas deadline, 4 hours before it. Canvas sends some deadlines as a date with no time. Those count as 11:59 PM Pacific on that date, for the reminder time, for urgency and for whether the deadline has passed. If Canvas later sends 11:59 PM itself, it is still the same deadline. If the reminder time falls in quiet hours, the reminder comes just before they start. Many deadlines are at 11:59 PM, so a plain "24 hours before" would land in quiet hours nearly every time. The feed has no submission status, so every reminder says that FRIDAY can't see whether the work was handed in.
 - **Morning briefing.** Canvas work due today and tomorrow. On a van day it also says when to leave, using the commute reader. FRIDAY doesn't know the user's work schedule, so other days have no departure time. It comes at a set time on ordinary days, and 60 minutes before the leave-by time on van days. If the leave-by time can't be worked out, the briefing still comes before the van leaves and says what is missing.
 
 Not in Tier 6:

@@ -171,7 +171,8 @@ document's Tier 6 guidance:
 - Most scheduled checks produce nothing most of the time
 - A calm log accumulates notes I can glance at when I choose
 - Only genuinely noteworthy things earn an actual interruption
-- Quiet hours are honored (non-urgent items wait for waking hours)
+- Quiet hours are honored (items wait for waking hours, except
+  the briefing on a van day)
 - Notices are held for me on return — never dropped into the void
   if I wasn't looking
 - Every surfaced item is dismissible
