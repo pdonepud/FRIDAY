@@ -171,6 +171,20 @@ def _words(text: str) -> list[str]:
     return [_SHORT.get(word, word) for word in re.findall(r"\w+", text)]
 
 
+def _tokens(text: str) -> list[str]:
+    """Split a question into words, with each unit such as "Ste 5" as one token.
+
+    A unit token starts with "#". It may be part of a name (Fire Station #5),
+    so only ``_after_address`` may ignore it.
+    """
+    tokens: list[str] = []
+    end = 0
+    for unit in _UNIT.finditer(text):
+        tokens += [*_words(text[end : unit.start()]), "#" + " ".join(_words(unit[0]))]
+        end = unit.end()
+    return tokens + _words(text[end:])
+
+
 def _clean(text: str) -> str:
     """Put untrusted text on one line, without control characters, clipped."""
     spaced = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
@@ -178,12 +192,18 @@ def _clean(text: str) -> str:
     return text if len(text) <= _MAX_LABEL_CHARS else text[: _MAX_LABEL_CHARS - 1].rstrip() + "…"
 
 
-def _is_address(query: list[str], place: Place) -> bool:
-    """Whether ``query`` starts with the house number and street of ``place``."""
+def _after_address(query: list[str], place: Place) -> list[str] | None:
+    """Return what follows the house number, street and unit of ``place``.
+
+    ``None`` means ``query`` doesn't start with that number and street.
+    """
     number, street = _words(place.number), _words(place.street)
-    if not number or not street:
-        return False
-    return query[: len(number) + len(street)] == number + street
+    end = len(number) + len(street)
+    if not number or not street or query[:end] != number + street:
+        return None
+    if query[end : end + 1] and query[end].startswith("#"):
+        end += 1
+    return query[end:]
 
 
 def _is_there(where: list[str], place: Place) -> bool:
@@ -194,8 +214,8 @@ def _is_there(where: list[str], place: Place) -> bool:
     """
     if where[:1] == ["at"]:
         where = where[1:]
-    if _is_address(where, place):
-        where = where[len(_words(place.number)) + len(_words(place.street)) :]
+    if (rest := _after_address(where, place)) is not None:
+        where = rest
     for country in _COUNTRY:
         if where[-len(country) :] == country:
             where = where[: -len(country)]
@@ -212,16 +232,20 @@ def _is_named(query: list[str], place: Place) -> bool:
     A building can be named after its own address. That counts as an address,
     or an invented house number would be offered back as a name.
     """
-    if _is_address(query, place):
+    if _after_address(query, place) is not None:
         return False
     name = _words(place.name)
     if name[:1] == ["the"]:
         name = name[1:]
     if query[:1] == ["the"]:
         query = query[1:]
-    if not name or query[: len(name)] != name:
+    if not name:
         return False
-    return _is_there(query[len(name) :], place)
+    for end in range(1, len(query) + 1):
+        # A number in the question must be in the name too.
+        if " ".join(query[:end]).replace("#", "").split() == name:
+            return _is_there(query[end:], place)
+    return False
 
 
 # --- choosing ------------------------------------------------------------
@@ -255,9 +279,9 @@ def _sure(places: Sequence[Place]) -> list[Place]:
 
 def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
     """Return the one place ``text`` means, or up to five to ask about."""
-    query = _words(_UNIT.sub(" ", text))
+    query = _tokens(text)
     places = sorted(places, key=lambda place: place.meters)
-    addressed = [place for place in places if _is_address(query, place)]
+    addressed = [place for place in places if _after_address(query, place) is not None]
     named = [place for place in places if _is_named(query, place)]
     there = [place for place in addressed if _is_there(query, place)]
     for matches, by_name in ((there, False), (named, True)):
@@ -271,7 +295,8 @@ def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
         # The address exists, but not in the city that was named. Datasets
         # disagree about city lines, so the user decides.
         return tuple(elsewhere[:_MAX_CANDIDATES])
-    if query and query[0][0].isdigit() and not named:
+    first = next((token for token in query if not token.startswith("#")), "")
+    if first[:1].isdigit() and not named:
         # Offering the nearest guesses would repeat an invented house number.
         raise PlaceError(
             "Geoapify couldn't confirm that address, so there is no leave-by time. "

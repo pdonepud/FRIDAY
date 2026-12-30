@@ -346,6 +346,67 @@ async def test_unit_is_ignored(unit):
     assert "STATUS: ON TIME." in result.content
 
 
+_STATION = spot("Fire Station")
+_STATION_5 = spot("Fire Station #5", "7 Elm Street", north=0.02)
+
+
+@pytest.mark.parametrize(
+    ("query", "results"),
+    [
+        ("Fire Station #5", [_STATION, _STATION_5]),
+        ("Fire Station #5", [_STATION_5]),
+        ("Fire Station 5, Springfield", [_STATION, _STATION_5]),
+        ("Fire Station #5 at 7 Elm St Ste B", [_STATION, _STATION_5]),
+    ],
+)
+async def test_numbered_name_finds_its_own_number(query, results):
+    result = await ask(Services(*results), query)
+    assert "STATUS: ON TIME." in result.content
+    assert "Fire Station #5, 7 Elm Street" in result.content
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("Fire Station #5", "Fire Station"),
+        ("Fire Station #5", "Fire Station #6"),
+        ("Fire Station", "Fire Station #5"),
+        ("Studio Unit B", "Studio"),
+    ],
+)
+async def test_place_with_another_number_is_only_offered(query, name):
+    services = Services(spot(name))
+    result = await ask(services, query)
+    assert result.content.startswith(_ASK)
+    assert services.routes == []
+
+
+async def test_unit_can_be_part_of_a_name():
+    result = await ask(Services(spot("Studio"), spot("Studio Unit B", north=0.02)), "Studio Unit B")
+    assert "STATUS: ON TIME." in result.content
+    assert "Studio Unit B" in result.content
+
+
+@pytest.mark.parametrize("query", ["500 Oak St Ste B", "Fire Station at 500 Oak St Suite B"])
+async def test_unit_right_after_the_address_is_dropped(query):
+    result = await ask(Services(_STATION), query)
+    assert "STATUS: ON TIME." in result.content
+
+
+@pytest.mark.parametrize(
+    "query", ["500 Oak St, Springfield Ste B", "Fire Station Ste B, Springfield"]
+)
+async def test_unit_anywhere_else_is_not_dropped(query):
+    result = await ask(Services(_STATION), query)
+    assert result.content.startswith(_ASK)
+
+
+async def test_unit_before_an_invented_house_number_is_refused():
+    services = Services(spot(address="99999 Oak Street", kind="building", confidence=0.5))
+    result = await ask(services, "Apt 4, 99999 Oak Street")
+    assert result.content == _NOT_CONFIRMED
+
+
 async def test_business_with_its_whole_address():
     services = Services(spot("Target"), spot("Target", "9 Elm Street", north=0.02))
     result = await ask(services, "Target, 9 Elm St, Springfield")
