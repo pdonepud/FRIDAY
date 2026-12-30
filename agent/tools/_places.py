@@ -26,6 +26,7 @@ messages are never passed on.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -78,7 +79,11 @@ _RELATIVE = re.compile(
     r"\b(?:near|nearby|around|close to|closest to|nearest to|next to) "
     r"(?:me|here|home|work|campus|my \w+|the office)\b"
 )
-_UNIT = re.compile(r"(?:\b(?:apt|apartment|suite|ste|unit)\b|#)\.?\s*\w+", re.IGNORECASE)
+#: Only before a number or one letter: Ste. Genevieve is a city.
+_UNIT = re.compile(
+    r"(?:\b(?:apt|apartment|suite|ste|unit)\b\.?\s*#?|#)\s*(?:[\w-]*\d[\w-]*|[a-z]\b)",
+    re.IGNORECASE,
+)
 _APOSTROPHES = re.compile("['`\u00b4\u2018\u2019\u201b\u02bc\u2032]")
 #: One spelling for each word that addresses shorten.
 _SHORT: Final[dict[str, str]] = {
@@ -111,9 +116,12 @@ _SHORT: Final[dict[str, str]] = {
     "ninth": "9th",
     "tenth": "10th",
 }
-#: Words around a city that say nothing about which place is meant.
-_FILLER: Final[frozenset[str]] = frozenset(
-    {"in", "at", "on", "the", "us", "usa", "united", "states", "of", "america"}
+#: May end an address. The longer one is tried first.
+_COUNTRY: Final[tuple[list[str], ...]] = (
+    ["united", "states", "of", "america"],
+    ["united", "states"],
+    ["usa"],
+    ["us"],
 )
 
 
@@ -136,8 +144,8 @@ class Place:
     name: str
     number: str
     street: str
-    #: Normalised words of the city, the state's name and code, and the ZIP.
-    area: frozenset[str]
+    #: Every normalised way to write its city, state and ZIP, each optional.
+    areas: frozenset[str]
     kind: str
     confidence: float
     location: Location = field(repr=False)
@@ -181,12 +189,21 @@ def _is_address(query: list[str], place: Place) -> bool:
 def _is_there(where: list[str], place: Place) -> bool:
     """Whether ``where``, such as an address or only a city, fits ``place``.
 
-    Other words must be in its city, state or ZIP. A street name doesn't
-    count: East Santa Clara Street is in San Jose.
+    After the address, only its whole city, its state and its ZIP may follow,
+    in that order: San Francisco isn't South San Francisco.
     """
+    if where[:1] == ["at"]:
+        where = where[1:]
     if _is_address(where, place):
         where = where[len(_words(place.number)) + len(_words(place.street)) :]
-    return set(where) <= place.area | _FILLER
+    for country in _COUNTRY:
+        if where[-len(country) :] == country:
+            where = where[: -len(country)]
+            break
+    # Before a ZIP, or on its own, "in" can only be Indiana.
+    if len(where) > 1 and where[0] in ("in", "at") and not where[1].isdigit():
+        where = where[1:]
+    return " ".join(where) in place.areas
 
 
 def _is_named(query: list[str], place: Place) -> bool:
@@ -291,13 +308,17 @@ def _to_place(result: dict[str, Any], near: Location) -> Place:
         raise ValueError("no address")
     location = Location(_number(result["lat"], -90, 90), _number(result["lon"], -180, 180))
     kind = _text(result, "result_type")
-    area = " ".join(_text(result, key) for key in ("city", "state", "state_code", "postcode"))
+    areas = itertools.product(
+        ("", _text(result, "city")),
+        ("", _text(result, "state"), _text(result, "state_code")),
+        ("", _text(result, "postcode")),
+    )
     return Place(
         label=label,
         name=_text(result, "name") or (_text(result, "street") if kind == "street" else ""),
         number=_text(result, "housenumber"),
         street=_text(result, "street"),
-        area=frozenset(_words(area)),
+        areas=frozenset(" ".join(_words(" ".join(area))) for area in areas),
         kind=kind,
         confidence=_number(result["rank"].get("confidence", 0), 0, 1),
         location=location,
@@ -334,7 +355,7 @@ def _parse(response: httpx.Response, near: Location) -> list[Place]:
 
 
 class PlaceFinder:
-    """Looks places up, and remembers the last candidates for ten minutes.
+    """Looks places up, and lets the last candidates be chosen for ten minutes.
 
     ``client`` returns the commute tool's HTTP client, which that tool
     closes. Nothing here is written to disk.

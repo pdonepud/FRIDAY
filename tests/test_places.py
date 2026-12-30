@@ -262,6 +262,90 @@ async def test_city_in_the_street_name_does_not_count(name):
     assert services.routes == []
 
 
+def _in(city: str, state: str, code: str, **fields) -> dict:
+    return {"city": city, "state": state, "state_code": code, **fields}
+
+
+@pytest.mark.parametrize("name", [None, "Target"])
+@pytest.mark.parametrize(
+    ("asked", "city"),
+    [
+        ("San Francisco", "South San Francisco"),
+        ("South San Francisco", "San Francisco"),
+        ("Palo Alto, CA", "East Palo Alto"),
+        ("Jose San", "San Jose"),
+        ("San", "San Jose"),
+        ("CA San Jose", "San Jose"),
+        ("San Jose, 95000 CA", "San Jose"),
+    ],
+)
+async def test_only_the_whole_city_state_and_zip_in_order_match(name, asked, city):
+    services = Services(spot(name, city=city))
+    result = await ask(services, f"{name or '500 Oak St'}, {asked}")
+    assert result.content.startswith(_ASK)
+    assert city in listed(result.content)[0]
+    assert services.routes == []
+
+
+@pytest.mark.parametrize(
+    "start", ["500 Oak St", "Target", "Target, 500 Oak St", "Target at 500 Oak St"]
+)
+@pytest.mark.parametrize(
+    "end",
+    [
+        "",
+        ", San Jose",
+        " in San Jose",
+        " at San Jose, CA",
+        ", San Jose, California 95000",
+        ", San Jose 95000, USA",
+        ", CA",
+        ", 95000",
+        ", CA 95000, United States of America",
+        " in San Jose, US",
+    ],
+)
+async def test_each_part_of_the_area_is_optional(start, end):
+    result = await ask(Services(spot("Target", city="San Jose")), start + end)
+    assert "STATUS: ON TIME." in result.content
+
+
+@pytest.mark.parametrize("start", ["500 Oak St", "Target"])
+@pytest.mark.parametrize(
+    "end", ["Columbus, IN", "Columbus, Indiana", "IN", "IN 95000", "Columbus, IN 95000, USA"]
+)
+async def test_in_as_a_state_is_indiana(start, end):
+    """Ohio is around the corner, Indiana is over 50 miles away."""
+    ohio = spot("Target", **_in("Columbus", "Ohio", "OH"))
+    indiana = spot("Target", north=1, **_in("Columbus", "Indiana", "IN"))
+    services = Services(ohio, indiana)
+    result = await ask(services, f"{start}, {end}")
+    assert "STATUS: ON TIME." in result.content
+    assert services.routes[0].url.path.endswith("/-20.111111,10.111111;-20.111111,11.111111")
+
+    result = await ask(Services(ohio), f"{start}, {end}")
+    assert result.content.startswith(_ASK)
+
+
+async def test_city_that_starts_with_a_unit_word_is_kept():
+    services = Services(spot(**_in("Farmington", "Missouri", "MO")))
+    result = await ask(services, "500 Oak St, Ste. Genevieve, MO")
+    assert result.content.startswith(_ASK)
+    assert services.routes == []
+
+    right = spot(**_in("Ste. Genevieve", "Missouri", "MO"))
+    result = await ask(Services(right), "500 Oak St, Ste. Genevieve, MO")
+    assert "STATUS: ON TIME." in result.content
+
+
+@pytest.mark.parametrize(
+    "unit", ["Ste 200", "Ste B", "Suite B-12", "Apt. 4b", "apt #4", "# 12", "Unit C"]
+)
+async def test_unit_is_ignored(unit):
+    result = await ask(Services(spot(kind="building")), f"500 Oak St {unit}, Springfield, CA")
+    assert "STATUS: ON TIME." in result.content
+
+
 async def test_business_with_its_whole_address():
     services = Services(spot("Target"), spot("Target", "9 Elm Street", north=0.02))
     result = await ask(services, "Target, 9 Elm St, Springfield")
