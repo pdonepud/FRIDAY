@@ -1,6 +1,6 @@
 """Tests for the commute tool (``agent/tools/commute.py``).
 
-Every request goes to an ``httpx.MockTransport``. The token and the
+Every request goes to an ``httpx.MockTransport``. The key and the
 locations are made up. January 2027: Tuesday is the 5th.
 """
 
@@ -17,15 +17,15 @@ import pytest
 from agent.tools import ToolRegistry, commute
 from agent.tools.commute import CommuteDeparture, commute_tools
 
-TOKEN = "pk.FAKEsecret123"
+KEY = "0123456789abcdefFAKEKEY012345678"
 ENV = {
-    "MAPBOX_TOKEN": TOKEN,
+    "GEOAPIFY_API_KEY": KEY,
     "FRIDAY_HOME_LOCATION": "10.111111, -20.111111",
     "FRIDAY_WORK_LOCATION": "10.222222,-20.222222",
     "FRIDAY_CAMPUS_LOCATION": "10.333333,-20.333333",
     "FRIDAY_CAMPUS_VAN": "Tue,Thu 08:00 2027-01-04..2027-03-12",
 }
-_PRIVATE = (TOKEN, "10.111111", "20.111111", "10.222222", "20.222222")
+_PRIVATE = (KEY, "10.111111", "20.111111", "10.222222", "20.222222")
 _VAN_LINE = "Assumption: van time is from your settings, not live."
 _PACIFIC = ZoneInfo("America/Los_Angeles")
 
@@ -37,18 +37,31 @@ def pacific(day: int, hour: int, minute: int = 0, month: int = 1, second: int = 
 _SUNDAY = pacific(3, 12)
 
 
-def reply(
-    minutes: float = 20, typical: bool = False, snapped=(3, 4), miles: float = 5, **fields
-) -> httpx.Response:
-    """A Directions reply."""
-    route = {"duration": minutes * 60, "distance": miles * 1609.344, "legs": [{"steps": []}]}
-    if typical:
-        route["duration_typical"] = route["legs"][0]["duration_typical"] = 60
-    body = {"code": "Ok", "routes": [route], "waypoints": [{"distance": d} for d in snapped]}
-    return httpx.Response(200, json=body | fields)
+def reply(minutes: float = 20, miles: float = 5, moved=(3, 4), **fields):
+    """Return a function that answers a routing request.
+
+    The route runs between the places that were asked for, except that its
+    ends are ``moved`` that many metres north.
+    """
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        stops = [stop.split(",") for stop in request.url.params["waypoints"].split("|")]
+        start, end = (
+            {"lat": float(lat) + meters / 111_195, "lon": float(lon)}
+            for (lat, lon), meters in zip(stops, moved, strict=True)
+        )
+        middle = {"lat": 0, "lon": 0}
+        route = {
+            "time": minutes * 60,
+            "distance": miles * 1609.344,
+            "geometry": [[start, middle], [middle, end]],
+        }
+        return httpx.Response(200, json={"results": [route | fields]})
+
+    return _answer
 
 
-class Mapbox(httpx.MockTransport):
+class Geoapify(httpx.MockTransport):
     """Sends ``replies`` in turn, repeating the last, and keeps the requests."""
 
     def __init__(self, *replies) -> None:
@@ -61,7 +74,7 @@ class Mapbox(httpx.MockTransport):
         answer = self._replies.pop(0) if len(self._replies) > 1 else self._replies[0]
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return answer(request) if callable(answer) else answer
 
 
 def make_registry(transport, now=_SUNDAY, **env) -> ToolRegistry:
@@ -74,7 +87,7 @@ def make_registry(transport, now=_SUNDAY, **env) -> ToolRegistry:
 
 async def ask(inp, transport=None, now=_SUNDAY, **env):
     """Go through ``dispatch``, as Claude does."""
-    registry = make_registry(transport or Mapbox(), now, **env)
+    registry = make_registry(transport or Geoapify(), now, **env)
     try:
         return await registry.dispatch("commute_departure", inp)
     finally:
@@ -109,7 +122,8 @@ async def test_van_on_a_later_day_renders_in_full():
             "Assumption: e-bike speed factor 1.",
             "Assumption: van time is from your settings, not live. "
             "Never say the van is confirmed to be running.",
-            "Source: Mapbox. Retrieved Sun Jan 3, 12:00 PM PST. It goes out of date quickly.",
+            "Source: Powered by Geoapify. © OpenStreetMap contributors. "
+            "Retrieved Sun Jan 3, 12:00 PM PST. It goes out of date quickly.",
         ]
     )
 
@@ -158,8 +172,7 @@ async def test_class_day_status(now, status):
 )
 async def test_arrival_is_rounded_once(inp, now, arrives):
     """620 s from :40 is exactly on the minute, though it is "11 min"."""
-    route = {"duration": 620, "distance": 1609.344}
-    content = await ask_ok(inp, Mapbox(reply(routes=[route])), now=now)
+    content = await ask_ok(inp, Geoapify(reply(time=620, miles=1)), now=now)
     assert content.startswith(
         "STATUS: LEAVE NOW. The safety margin is already being used. "
         f"Leaving now arrives {arrives} AM PST, 0 min before."
@@ -169,10 +182,9 @@ async def test_arrival_is_rounded_once(inp, now, arrives):
 
 async def test_arrival_uses_the_ebike_time():
     """1000 s at factor 1.6 is 625 s, so 12:00:35 becomes 12:11."""
-    route = {"duration": 1000, "distance": 1609.344}
     now = pacific(3, 12, 0, second=35)
     content = await ask_ok(
-        WORK, Mapbox(reply(routes=[route])), now=now, FRIDAY_EBIKE_SPEED_FACTOR="1.6"
+        WORK, Geoapify(reply(time=1000)), now=now, FRIDAY_EBIKE_SPEED_FACTOR="1.6"
     )
     assert "Leaving now arrives about Sun Jan 3, 12:11 PM PST." in content
 
@@ -224,7 +236,7 @@ def by(clock: str, day: str = "tuesday") -> dict[str, str]:
 async def test_nine_o_clock_class_on_a_van_day():
     """The case from #125's live check, which used to say 8:26."""
     content = await ask_ok(
-        by("09:00"), Mapbox(reply(40)), FRIDAY_EBIKE_SPEED_FACTOR="1.4", **ARRIVES
+        by("09:00"), Geoapify(reply(40)), FRIDAY_EBIKE_SPEED_FACTOR="1.4", **ARRIVES
     )
     assert content.splitlines()[:5] == [
         "STATUS: ON TIME. Leave by Tue Jan 5, 7:21 AM PST.",
@@ -511,14 +523,22 @@ async def test_no_day_and_no_time_has_no_note():
     assert "wasn't used" not in await ask_ok(WORK)
 
 
-async def test_request_sends_longitude_first():
-    mapbox = Mapbox()
-    await ask_ok({"destination": "home", "origin": "work"}, mapbox)
-    [request] = mapbox.requests
-    assert request.url.path == (
-        "/directions/v5/mapbox/cycling/-20.222222,10.222222;-20.111111,10.111111"
-    )
-    assert dict(request.url.params) == {"overview": "false", "access_token": TOKEN}
+@pytest.mark.parametrize(
+    ("mode", "asked"),
+    [("cycling", {"mode": "bicycle"}), ("driving", {"mode": "drive", "traffic": "free_flow"})],
+)
+async def test_request_sends_latitude_first(mode, asked):
+    geoapify = Geoapify()
+    await ask_ok({"destination": "home", "origin": "work", "mode": mode}, geoapify)
+    [request] = geoapify.requests
+    assert (request.url.host, request.url.path) == ("api.geoapify.com", "/v1/routing")
+    assert dict(request.url.params) == {
+        "waypoints": "10.222222,-20.222222|10.111111,-20.111111",
+        **asked,
+        "units": "metric",
+        "format": "json",
+        "apiKey": KEY,
+    }
 
 
 @pytest.mark.parametrize(
@@ -538,11 +558,11 @@ async def test_request_sends_longitude_first():
     ],
 )
 async def test_bad_input_sends_nothing(inp, message):
-    mapbox = Mapbox()
-    result = await ask(inp, mapbox)
+    geoapify = Geoapify()
+    result = await ask(inp, geoapify)
     assert result.is_error
     assert result.content == f"Bad input: {message}"
-    assert mapbox.requests == []
+    assert geoapify.requests == []
 
 
 async def test_bad_day_lists_the_choices():
@@ -551,22 +571,38 @@ async def test_bad_day_lists_the_choices():
 
 
 async def test_place_that_is_not_set():
-    mapbox = Mapbox()
-    result = await ask(WORK, mapbox, FRIDAY_WORK_LOCATION="")
+    geoapify = Geoapify()
+    result = await ask(WORK, geoapify, FRIDAY_WORK_LOCATION="")
     assert result.is_error
     assert result.content == (
         "The work location isn't set. The user needs to add FRIDAY_WORK_LOCATION to .env, "
         "then restart."
     )
-    assert mapbox.requests == []
+    assert geoapify.requests == []
 
 
-async def test_place_far_from_a_road_is_reported_first():
-    content = await ask_ok(WORK, Mapbox(reply(snapped=(500, 2400))))
+@pytest.mark.parametrize(
+    ("moved", "warning"), [((499, 2400), "work is 2400 m"), ((900, 499), "home is 900 m")]
+)
+async def test_place_far_from_a_road_is_reported_first(moved, warning):
+    content = await ask_ok(WORK, Geoapify(reply(moved=moved)))
     assert content.startswith(
-        "INCOMPLETE: work is 2400 m from the nearest road, so its location may be wrong. Say so."
+        f"INCOMPLETE: {warning} from the nearest road, so its location may be wrong. Say so."
     )
-    assert "home is" not in content
+    assert content.count("from the nearest road") == 1
+
+
+@pytest.mark.parametrize("mode", ["cycling", "driving"])
+async def test_ferry_is_reported_first(mode):
+    content = await ask_ok({**WORK, "mode": mode}, Geoapify(reply(ferry=True)))
+    assert content.startswith(
+        "INCOMPLETE: this route uses a ferry, and its timetable wasn't checked. Say so."
+    )
+
+
+@pytest.mark.parametrize("fields", [{}, {"ferry": False}])
+async def test_route_without_a_ferry_does_not_mention_one(fields):
+    assert "ferry" not in await ask_ok(WORK, Geoapify(reply(**fields)))
 
 
 # --- modes ---------------------------------------------------------------
@@ -584,114 +620,84 @@ async def test_ebike_factor_divides_the_time_and_rounds_up(factor, minutes, leav
     assert f"Assumption: e-bike speed factor {factor or 1}." in content
 
 
-async def test_driving_asks_again_for_the_departure_time():
-    mapbox = Mapbox(reply(30, typical=True), reply(45.5, typical=True, miles=8))
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox, FRIDAY_EBIKE_SPEED_FACTOR="2")
-    first, second = mapbox.requests
-    assert "/mapbox/driving-traffic/" in first.url.path
-    assert "depart_at" not in first.url.params
-    # 5:00 PM less 30 min and the 10 min buffer, in UTC.
-    assert second.url.params["depart_at"] == "2027-01-04T00:20:00Z"
-    assert "Leave by Sun Jan 3, 4:04 PM PST." in content
-    # Minutes and miles are both from the second route.
-    assert (
-        "46 min, 8.0 mi, driving. "
-        "Traffic estimate for leaving at 4:20 PM; live coverage is not confirmed. "
-        "Traffic at the earlier leave-by time wasn't checked. Say so."
-    ) in content
-    assert "Margin: 10 min driving buffer." in content
-    assert "e-bike" not in content.lower()
-    assert len(mapbox.requests) == 2
+DRIVE_BY_FIVE = {**BY_FIVE, "mode": "driving"}
 
 
-@pytest.mark.parametrize("later", [10, 30])
-async def test_checked_departure_is_kept_when_it_is_fast_enough(later):
-    """Leaving later than 4:20 might work too, but nobody checked."""
-    mapbox = Mapbox(reply(30, typical=True), reply(later, typical=True))
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
-    assert content.startswith("STATUS: ON TIME. Leave by Sun Jan 3, 4:20 PM PST.")
-    assert f"{later} min, 5.0 mi, driving. Traffic estimate for leaving at 4:20 PM;" in content
-    assert "wasn't checked" not in content
-    assert len(mapbox.requests) == 2
-
-
-async def test_leaving_now_uses_the_travel_time_now():
-    """30 min now but 70 later: the van can still be caught by leaving now."""
-    mapbox = Mapbox(reply(30, typical=True), reply(70, typical=True, miles=8))
-    content = await ask_ok({**CAMPUS, "mode": "driving"}, mapbox, now=pacific(5, 7, 5))
-    assert content.startswith(
-        "STATUS: LEAVE NOW. Traffic is estimated to be too slow later. "
-        "Leaving now arrives at the van stop about Tue Jan 5, 7:35 AM PST, 25 min before."
+async def test_driving_by_a_time_renders_in_full():
+    """One request: Geoapify gives the same time for every departure."""
+    geoapify = Geoapify(reply(30, miles=8))
+    content = await ask_ok(DRIVE_BY_FIVE, geoapify, FRIDAY_EBIKE_SPEED_FACTOR="2")
+    assert content == "\n".join(
+        [
+            "STATUS: ON TIME. Leave by Sun Jan 3, 4:15 PM PST.",
+            "Arrive by: Sun Jan 3, 5:00 PM PST.",
+            "Trip: home to work, 30 min, 8.0 mi, driving. "
+            "Clear-road estimate. It does not include current traffic. Say so.",
+            "Margin: 15 min driving buffer.",
+            "Source: Powered by Geoapify. © OpenStreetMap contributors. "
+            "Retrieved Sun Jan 3, 12:00 PM PST. It goes out of date quickly.",
+        ]
     )
-    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
-    assert "wasn't checked" not in content
-
-
-@pytest.mark.parametrize("inp", [WORK, BY_FIVE])
-@pytest.mark.parametrize("typical", [True, False])
-async def test_driving_never_claims_live_traffic(inp, typical):
-    """``duration_typical`` is about typical conditions, so it proves nothing."""
-    content = await ask_ok({**inp, "mode": "driving"}, Mapbox(reply(30, typical=typical)))
-    assert "; live coverage is not confirmed." in content
-    assert content.lower().count("live") == 1
-
-
-def test_description_forbids_the_live_traffic_claim():
-    assert "never say they include live traffic" in CommuteDeparture.spec.description
-
-
-async def test_driving_with_no_time_asks_once_about_now():
-    mapbox = Mapbox(reply(30, typical=True))
-    content = await ask_ok({**WORK, "mode": "driving"}, mapbox)
-    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
-    assert len(mapbox.requests) == 1
-
-
-async def test_driving_when_it_is_time_to_go_never_asks_about_the_past():
-    mapbox = Mapbox(reply(30, typical=True))
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox, now=pacific(3, 16, 25))
-    assert content.startswith("STATUS: LEAVE NOW.")
-    assert "estimate for leaving now" in content
-    assert len(mapbox.requests) == 1
+    assert len(geoapify.requests) == 1
 
 
 @pytest.mark.parametrize(
-    ("first", "second", "warning"),
-    [
-        ((0, 0), (0, 2400), "work is 2400 m"),
-        ((0, 2400), (0, 0), "work is 2400 m"),
-        ((0, 800), (0, 2400), "work is 2400 m"),
-        ((900, 0), (), "home is 900 m"),
-    ],
+    ("minutes", "buffer", "leave"),
+    [(5, 10, "4:45"), (20, 10, "4:30"), (20.5, 11, "4:28"), (60, 30, "3:30")],
 )
-async def test_either_route_can_show_a_wrong_location(first, second, warning):
-    mapbox = Mapbox(reply(30, snapped=first), reply(30, snapped=second))
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
-    assert content.startswith(f"INCOMPLETE: {warning} from the nearest road, so its location")
-    assert content.count("from the nearest road") == 1
+async def test_driving_buffer_is_ten_minutes_or_half_the_drive(minutes, buffer, leave):
+    content = await ask_ok(DRIVE_BY_FIVE, Geoapify(reply(minutes)))
+    assert f"Margin: {buffer} min driving buffer." in content
+    assert f"Leave by Sun Jan 3, {leave} PM PST." in content
 
 
-_HUGE = [10**400, 1e308]
+async def test_cycling_buffer_does_not_grow():
+    content = await ask_ok(BY_FIVE, Geoapify(reply(60)))
+    assert "Margin: 5 min cycling buffer." in content
+    assert "Leave by Sun Jan 3, 3:55 PM PST." in content
+
+
+async def test_driving_to_the_van_adds_the_boarding_time():
+    content = await ask_ok({**CAMPUS, "mode": "driving"}, Geoapify(reply(30)))
+    assert "Margin: 15 min driving buffer + 5 min to board." in content
+    assert "Leave by Tue Jan 5, 7:10 AM PST." in content
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("inp", "now"),
     [
-        httpx.Response(422),
-        httpx.Response(429),
-        httpx.ReadTimeout("x"),
-        httpx.Response(200, text="<html>"),
-        *(reply(routes=[{"duration": huge, "distance": 1}]) for huge in _HUGE),
-        *(reply(routes=[{"duration": 1, "distance": huge}]) for huge in _HUGE),
-        *(reply(snapped=(0, huge)) for huge in _HUGE),
+        (WORK, _SUNDAY),
+        (BY_FIVE, _SUNDAY),
+        (BY_FIVE, pacific(3, 16, 25)),
+        (BY_FIVE, pacific(3, 16, 45)),
+        (CAMPUS, _SUNDAY),
+        (CAMPUS, pacific(5, 7, 45)),
     ],
 )
-async def test_failed_second_request_keeps_the_first_answer(failure):
-    mapbox = Mapbox(reply(30, typical=True), failure)
-    content = await ask_ok({**BY_FIVE, "mode": "driving"}, mapbox)
-    assert content.startswith("INCOMPLETE: traffic at departure time is unknown")
-    assert "Leave by Sun Jan 3, 4:20 PM PST." in content
-    assert "30 min, 5.0 mi, driving. Traffic estimate for leaving now; live" in content
+async def test_every_driving_answer_says_traffic_is_not_included(inp, now):
+    geoapify = Geoapify(reply(30))
+    content = await ask_ok({**inp, "mode": "driving"}, geoapify, now=now)
+    assert "It does not include current traffic. Say so." in content
+    # So does every arrival time.
+    assert content.count("Leaving now arrives") == content.count(" if the roads are clear")
+    assert "live traffic" not in content
+    assert len(geoapify.requests) == 1
+
+
+async def test_driving_when_it_is_time_to_go():
+    content = await ask_ok(DRIVE_BY_FIVE, Geoapify(reply(30)), now=pacific(3, 16, 25))
+    assert content.startswith(
+        "STATUS: LEAVE NOW. The safety margin is already being used. Leaving now arrives "
+        "about Sun Jan 3, 4:55 PM PST if the roads are clear, 5 min before."
+    )
+
+
+async def test_cycling_answers_do_not_mention_clear_roads():
+    assert "roads are clear" not in await ask_ok(WORK)
+
+
+def test_description_asks_to_say_traffic_is_not_included():
+    assert "always say they don't include current traffic" in CommuteDeparture.spec.description
 
 
 async def test_mode_for_one_request_beats_the_setting():
@@ -702,47 +708,54 @@ async def test_mode_for_one_request_beats_the_setting():
 
 # --- failures ------------------------------------------------------------
 
-_REFUSED = (
-    "it refused the token. The user needs to check MAPBOX_TOKEN in .env: a public token "
-    "with no URL restrictions. Then restart"
-)
+_REFUSED = "it refused the key. The user needs to check GEOAPIFY_API_KEY in .env, then restart"
+_NO_ROAD = "Geoapify found no road near one of the places. Its location in .env may be wrong."
+_NO_ROUTE = "Geoapify found no route between those places for this mode."
+_NOT_SERVED = "it didn't serve the route"
+_HINT = "Please check waypoint coordinate order (lat/lon). LEAK"
+
+
+def bad_request(message) -> httpx.Response:
+    body = {"statusCode": 400, "error": "Bad Request", "message": message}
+    return httpx.Response(400, json=body)
 
 
 @pytest.mark.parametrize(
     ("answer", "content"),
     [
-        (httpx.Response(401, json={"message": "LEAK"}), f"Mapbox returned 401: {_REFUSED}"),
-        (httpx.Response(403, json={"message": "LEAK"}), f"Mapbox returned 403: {_REFUSED}"),
-        (httpx.Response(404), "Mapbox returned 404: it didn't serve the route"),
-        (
-            httpx.Response(422, json={"message": "LEAK"}),
-            "Mapbox returned 422: it didn't serve the route",
-        ),
-        (httpx.Response(429), "Mapbox rate-limited"),
-        (httpx.Response(503, text="LEAK"), "Mapbox returned 503: it didn't serve the route"),
+        (httpx.Response(401, json={"message": "LEAK"}), f"Geoapify returned 401: {_REFUSED}"),
+        (httpx.Response(403, json={"message": "LEAK"}), f"Geoapify returned 403: {_REFUSED}"),
+        (bad_request(f"No suitable edges near location. {_HINT}"), _NO_ROAD),
+        (bad_request(f"Locations are in unconnected regions. {_HINT}"), _NO_ROUTE),
+        (bad_request("LEAK"), f"Geoapify returned 400: {_NOT_SERVED}"),
+        (bad_request(None), f"Geoapify returned 400: {_NOT_SERVED}"),
+        (httpx.Response(400, text="LEAK"), f"Geoapify returned 400: {_NOT_SERVED}"),
+        (httpx.Response(400, json=["LEAK"]), f"Geoapify returned 400: {_NOT_SERVED}"),
+        (httpx.Response(400, json={}), f"Geoapify returned 400: {_NOT_SERVED}"),
+        (httpx.Response(404), f"Geoapify returned 404: {_NOT_SERVED}"),
+        (httpx.Response(429), "Geoapify rate-limited"),
+        (httpx.Response(503, text="LEAK"), f"Geoapify returned 503: {_NOT_SERVED}"),
         (
             httpx.Response(302, headers={"location": "https://evil.example/"}),
-            "Mapbox returned 302: it didn't serve the route",
+            f"Geoapify returned 302: {_NOT_SERVED}",
         ),
-        (httpx.ReadTimeout("LEAK"), "Mapbox took too long to answer."),
-        (httpx.ConnectError("LEAK"), "Couldn't reach Mapbox"),
-        (
-            reply(code="NoRoute", routes=[]),
-            "Mapbox found no route between those places for this mode.",
-        ),
-        (
-            reply(code="NoSegment", routes=[]),
-            "Mapbox found no road near one of the places. Its location in .env may be wrong.",
-        ),
+        (httpx.ReadTimeout("LEAK"), "Geoapify took too long to answer."),
+        (httpx.ConnectError("LEAK"), "Couldn't reach Geoapify"),
     ],
     ids=str,
 )
-async def test_failures_are_errors_with_fixed_text(answer, content):
-    mapbox = Mapbox(answer)
-    result = await ask(WORK, mapbox)
+async def test_failures_are_errors_with_fixed_text(caplog, answer, content):
+    caplog.set_level(logging.DEBUG)
+    geoapify = Geoapify(answer)
+    result = await ask(WORK, geoapify)
     assert result.is_error
     assert result.content == content
-    assert len(mapbox.requests) == 1
+    assert "LEAK" not in caplog.text
+    assert len(geoapify.requests) == 1
+
+
+_HUGE = [10**400, 1e308]
+_POINT = {"lat": 10, "lon": -20}
 
 
 @pytest.mark.parametrize(
@@ -751,23 +764,29 @@ async def test_failures_are_errors_with_fixed_text(answer, content):
         httpx.Response(200, text="<html>"),
         httpx.Response(200, json=[]),
         httpx.Response(200, json={}),
-        reply(routes=[]),
-        reply(routes=[{"duration": "9", "distance": 1}]),
-        reply(routes=[{"duration": True, "distance": 1}]),
-        reply(routes=[{"duration": -1, "distance": 1}]),
-        *(reply(routes=[{"duration": huge, "distance": 1}]) for huge in _HUGE),
-        *(reply(routes=[{"duration": 1, "distance": huge}]) for huge in _HUGE),
-        *(reply(snapped=(0, huge)) for huge in _HUGE),
+        httpx.Response(200, json={"results": []}),
+        httpx.Response(200, json={"results": ["x"]}),
+        httpx.Response(200, text='{"results":[{"time":NaN,"distance":1}]}'),
+        reply(time="9"),
+        reply(time=True),
+        reply(time=-1),
+        reply(time=None),
+        reply(distance="9"),
+        *(reply(time=huge) for huge in _HUGE),
+        *(reply(distance=huge) for huge in _HUGE),
         reply(minutes=24 * 60 + 1),
-        reply(snapped=("near", 0)),
-        reply(code="Odd"),
-        httpx.Response(200, text='{"code":"Ok","routes":[{"duration":NaN,"distance":1}]}'),
+        reply(geometry=None),
+        reply(geometry=[]),
+        reply(geometry=[[]]),
+        reply(geometry=[[{"lat": 10}, _POINT]]),
+        reply(geometry=[[_POINT, {"lat": 91, "lon": 0}]]),
+        reply(geometry=[[_POINT, {"lat": 0, "lon": 10**400}]]),
     ],
 )
 async def test_unreadable_reply(answer):
-    result = await ask(WORK, Mapbox(answer))
+    result = await ask(WORK, Geoapify(answer))
     assert result.is_error
-    assert result.content == "Mapbox sent a reply that couldn't be read."
+    assert result.content == "Geoapify sent a reply that couldn't be read."
 
 
 class Stuck(httpx.AsyncBaseTransport):
@@ -781,7 +800,7 @@ class Stuck(httpx.AsyncBaseTransport):
         if not self.waiting.is_set():
             self.waiting.set()
             await asyncio.Event().wait()
-        return reply()
+        return reply()(request)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -790,14 +809,14 @@ class Stuck(httpx.AsyncBaseTransport):
 async def test_total_deadline_ends_a_stuck_request(monkeypatch):
     monkeypatch.setattr(commute, "_TOTAL_DEADLINE_S", 0.05)
     result = await asyncio.wait_for(ask(WORK, Stuck()), 5)
-    assert result.content == "Mapbox took too long to answer."
+    assert result.content == "Geoapify took too long to answer."
 
 
 def test_deadlines_are_nested():
     assert commute._STEP_TIMEOUT_S < commute._TOTAL_DEADLINE_S < CommuteDeparture.spec.timeout_s
 
 
-# --- the token and the locations stay private ----------------------------
+# --- the key and the locations stay private ------------------------------
 
 
 @pytest.mark.parametrize(
@@ -806,8 +825,8 @@ def test_deadlines_are_nested():
         200,
         401,
         500,
-        httpx.ConnectError(f"https://api.mapbox.com/{TOKEN}"),
-        httpx.ReadTimeout(TOKEN),
+        httpx.ConnectError(f"https://api.geoapify.com/?apiKey={KEY}"),
+        httpx.ReadTimeout(KEY),
     ],
     ids=str,
 )
@@ -815,41 +834,41 @@ async def test_private_values_never_reach_logs_output_or_result(caplog, capsys, 
     caplog.set_level(logging.DEBUG)
     answer = outcome
     if isinstance(outcome, int):
-        answer = reply() if outcome == 200 else httpx.Response(outcome, text=TOKEN)
-    mapbox = Mapbox(answer)
-    result = await ask(WORK, mapbox)
-    assert TOKEN in str(mapbox.requests[0].url)  # the real URL is still requested
+        answer = reply() if outcome == 200 else httpx.Response(outcome, text=KEY)
+    geoapify = Geoapify(answer)
+    result = await ask(WORK, geoapify)
+    assert KEY in str(geoapify.requests[0].url)  # the real URL is still requested
     captured = capsys.readouterr()
     everything = "".join([caplog.text, captured.out, captured.err, result.content])
     assert not [value for value in _PRIVATE if value in everything]
     if isinstance(outcome, int):
         # httpx did log the request, so the filter had something to hide.
         [line] = [r.getMessage() for r in caplog.records if r.name == "httpx"]
-        assert "https://api.mapbox.com/[redacted]" in line
+        assert "https://api.geoapify.com/[redacted]" in line
         assert str(outcome) in line
 
 
 @pytest.mark.parametrize(
     "url",
     [
-        "https://API.MAPBOX.COM/directions/v5/1.5,2.5?ACCESS_TOKEN=pk.x",
-        "https://api.mapbox.com:443/v5/1.5,2.5?Access_Token=pk.x",
-        "https://api.mapbox.com/v5/1.5%2C2.5?access%5Ftoken=pk.x",
-        "https://api.mapbox.com?access_token=pk.x",
+        "https://API.GEOAPIFY.COM/v1/routing?waypoints=1.5,2.5&APIKEY=SECRET",
+        "https://api.geoapify.com:443/v1/routing?waypoints=1.5,2.5&apiKey=SECRET",
+        "https://api.geoapify.com/v1/routing?waypoints=1.5%2C2.5&api%4Bey=SECRET",
+        "https://api.geoapify.com?apiKey=SECRET",
     ],
 )
 async def test_every_spelling_of_the_url_is_redacted(caplog, url):
     caplog.set_level(logging.INFO)
-    await CommuteDeparture(commute.Settings(TOKEN, {})).aclose()
+    await CommuteDeparture(commute.Settings(KEY, {})).aclose()
     logging.getLogger("httpx").info("HTTP Request: %s %s", "GET", url)
-    assert "pk.x" not in caplog.text
+    assert "SECRET" not in caplog.text
     assert "2.5" not in caplog.text
-    assert "HTTP Request: GET https://api.mapbox.com/[redacted]" in caplog.text
+    assert "HTTP Request: GET https://api.geoapify.com/[redacted]" in caplog.text
 
 
 def test_other_log_lines_are_left_alone(caplog):
     caplog.set_level(logging.INFO)
-    CommuteDeparture(commute.Settings(TOKEN, {}))
+    CommuteDeparture(commute.Settings(KEY, {}))
     logging.getLogger("httpx").info("HTTP Request: GET %s", "https://example.com/a?b=c")
     assert "https://example.com/a?b=c" in caplog.text
 
@@ -890,7 +909,7 @@ async def test_one_client_per_session_closed_by_the_registry(monkeypatch):
         return built[-1]
 
     monkeypatch.setattr(commute.httpx, "AsyncClient", _client)
-    registry = make_registry(Mapbox())
+    registry = make_registry(Geoapify())
     assert built == []
     await registry.dispatch("commute_departure", WORK)
     await registry.dispatch("commute_departure", WORK)
@@ -905,14 +924,14 @@ async def test_one_client_per_session_closed_by_the_registry(monkeypatch):
 
 
 def test_minimal_settings_and_defaults(monkeypatch, capsys):
-    for name in ("MAPBOX_TOKEN", "FRIDAY_HOME_LOCATION", "FRIDAY_WORK_LOCATION"):
+    for name in ("GEOAPIFY_API_KEY", "FRIDAY_HOME_LOCATION", "FRIDAY_WORK_LOCATION"):
         monkeypatch.setenv(name, ENV[name])  # and the default environment is used
     [tool] = commute_tools()
     settings = tool._settings
     assert (settings.mode, settings.ebike_factor, settings.van) == ("cycling", 1.0, None)
     assert settings.places["home"] == commute.Location(10.111111, -20.111111)
     assert ToolRegistry([tool]).names() == ["commute_departure"]
-    assert capsys.readouterr().out == ""
+    assert "disabled" not in capsys.readouterr().out
 
 
 def test_van_schedule_is_read():
@@ -933,7 +952,7 @@ def test_van_arrival_time_is_read(times):
     assert (van.first, van.last) == (date(2027, 1, 4), date(2027, 3, 12))
 
 
-@pytest.mark.parametrize("name", ["MAPBOX_TOKEN", "FRIDAY_HOME_LOCATION"])
+@pytest.mark.parametrize("name", ["GEOAPIFY_API_KEY", "FRIDAY_HOME_LOCATION"])
 def test_missing_required_setting(capsys, name):
     env = {**ENV, name: ""}
     assert ToolRegistry(commute_tools(env), env).names() == []
@@ -952,11 +971,11 @@ def test_at_least_one_destination_is_needed(capsys):
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("MAPBOX_TOKEN", "sk.SECRETVALUE"),
-        ("MAPBOX_TOKEN", "pk.SECRETVALUE "),
-        ("MAPBOX_TOKEN", "pk.SECRETVALUE&x=1"),
-        ("MAPBOX_TOKEN", "pk."),
-        ("MAPBOX_TOKEN", "  "),
+        ("GEOAPIFY_API_KEY", "SECRETVALUE"),
+        ("GEOAPIFY_API_KEY", "SECRETVALUE 0123456789"),
+        ("GEOAPIFY_API_KEY", "SECRETVALUE&x=0123456789"),
+        ("GEOAPIFY_API_KEY", "SECRETVALUE" * 6),
+        ("GEOAPIFY_API_KEY", "  "),
         ("FRIDAY_HOME_LOCATION", "  "),
         ("FRIDAY_HOME_LOCATION", "77 SECRETVALUE St"),
         ("FRIDAY_HOME_LOCATION", "77.1"),
@@ -1012,6 +1031,7 @@ def test_van_time_in_the_clock_change_window_is_refused(capsys, times):
         ("FRIDAY_CAMPUS_VAN", "Sun 03:00 2027-01-04..2027-03-14"),
         ("FRIDAY_CAMPUS_VAN", "Sun 13:30 2027-01-04..2027-03-14"),
         ("FRIDAY_HOME_LOCATION", " 90 , -180 "),
+        ("GEOAPIFY_API_KEY", f" {KEY} "),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "0.5"),
         ("FRIDAY_EBIKE_SPEED_FACTOR", "2"),
         ("FRIDAY_COMMUTE_MODE", " CYCLING "),

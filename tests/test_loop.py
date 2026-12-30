@@ -7791,18 +7791,18 @@ async def test_text_turn_with_stocks(monkeypatch, capsys, mock_claude_client):
 
 
 async def test_text_turn_with_commute(monkeypatch, capsys, mock_claude_client):
-    """#125 — real ``run()`` wiring; Claude and Mapbox are fake."""
+    """#125 — real ``run()`` wiring; Claude and Geoapify are fake."""
     import httpx
     from anthropic.types import ToolUseBlock
 
     from agent import claude
     from agent.loop import run
     from tests.test_claude import _script_rounds
-    from tests.test_commute import ENV, TOKEN, reply
+    from tests.test_commute import ENV, KEY, reply
 
     monkeypatch.setattr(
         "agent.tools.commute.AsyncHTTPTransport",
-        lambda: httpx.MockTransport(lambda _request: reply(minutes=20)),
+        lambda: httpx.MockTransport(reply(minutes=20)),
     )
     for name, value in ENV.items():
         monkeypatch.setenv(name, value)
@@ -7830,7 +7830,7 @@ async def test_text_turn_with_commute(monkeypatch, capsys, mock_claude_client):
     assert [t.content for t in buffer] == ["how long to work?", "One sec. Twenty minutes."]
     out = capsys.readouterr().out
     assert "commute_departure is disabled" not in out
-    assert TOKEN not in out
+    assert KEY not in out
 
 
 async def test_voice_turn_with_canvas(monkeypatch, capsys, mock_claude_client):

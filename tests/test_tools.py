@@ -344,12 +344,12 @@ async def test_dispatch_upstream_4xx_includes_code_and_message() -> None:
 @pytest.mark.asyncio
 async def test_dispatch_upstream_5xx_includes_code_and_message() -> None:
     async def impl(_inp: Mapping[str, Any]) -> ToolResult:
-        raise ToolUpstreamError("Mapbox", 502, "upstream failure")
+        raise ToolUpstreamError("Geoapify", 502, "upstream failure")
 
     reg = ToolRegistry([_make_tool(impl=impl)], env={})
     r = await reg.dispatch("fake", {})
     assert r.is_error is True
-    assert r.content == "Mapbox returned 502: upstream failure"
+    assert r.content == "Geoapify returned 502: upstream failure"
 
 
 @pytest.mark.asyncio

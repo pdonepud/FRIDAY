@@ -1,4 +1,4 @@
-"""Stop tests from reaching Anthropic, Deepgram, ElevenLabs, Canvas, Yahoo or Mapbox.
+"""Stop tests from reaching Anthropic, Deepgram, ElevenLabs, Canvas, Yahoo or Geoapify.
 
 ``tests/conftest.py`` applies the guard to every test in the pytest
 process. Monkeypatches do not cross into a subprocess, so a child script
@@ -72,7 +72,7 @@ def targets() -> list[tuple[ModuleType | type, str, str]]:
     return [
         (agent.claude, "AsyncAnthropic", "Anthropic"),
         (agent.tools.canvas, "AsyncHTTPTransport", "Canvas"),
-        (agent.tools.commute, "AsyncHTTPTransport", "Mapbox"),
+        (agent.tools.commute, "AsyncHTTPTransport", "Geoapify"),
         (curl_cffi.requests.Session, "request", "Yahoo"),
         *voice_seams(),
     ]
