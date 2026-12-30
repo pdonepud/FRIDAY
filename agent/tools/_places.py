@@ -1,0 +1,381 @@
+"""Find the place a commute question names, with Geoapify (#151).
+
+One lookup is one forward-geocoding request. Mapbox still works out the
+travel time: its terms allow business results only together with a Mapbox
+map, and FRIDAY has none.
+
+## When a result is trusted
+
+``rank.confidence`` decides, never ``match_type``: a house number that
+doesn't exist comes back as a "full_match" with confidence 0.5. The reverse
+happens too, and a correct airport can score 0. So a result is accepted only
+with a high confidence *and* the right name or address. Anything else is a
+question for the user, and no travel time is worked out.
+
+The last list of candidates is kept, in this process only, so that the
+user's choice can be used without a search that would score it low again.
+
+## The request URL is private
+
+It holds the key, the place text and the coordinates of home, work or
+campus. The commute tool's logging filter hides all of it. Geoapify's own
+messages are never passed on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import unicodedata
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Final
+
+import httpx
+
+from agent.tools._errors import (
+    ToolError,
+    ToolInputError,
+    ToolRateLimitError,
+    ToolTransportError,
+    ToolUpstreamError,
+)
+
+__all__ = ["ATTRIBUTION", "KEY_ENV", "Location", "Place", "PlaceError", "PlaceFinder"]
+
+_log = logging.getLogger("agent.tools.commute")
+
+KEY_ENV: Final[str] = "GEOAPIFY_API_KEY"
+ATTRIBUTION: Final[str] = "Powered by Geoapify. © OpenStreetMap contributors"
+
+_SERVICE: Final[str] = "Geoapify"
+_SEARCH_URL: Final[str] = "https://api.geoapify.com/v1/geocode/search"
+#: Leaves most of the call's deadline to the travel-time requests.
+_SEARCH_TIMEOUT_S: Final[float] = 4.0
+_MAX_QUERY_CHARS: Final[int] = 100
+_MAX_LABEL_CHARS: Final[int] = 160
+#: A correct place can come after several states and cities.
+_RESULTS: Final[int] = 20
+_MAX_CANDIDATES: Final[int] = 5
+
+#: Exact addresses and real branches score 1, an invented house number 0.5.
+_MIN_CONFIDENCE: Final[float] = 0.95
+#: 50 miles. With a match this close, farther ones aren't what was meant.
+_NEARBY_M: Final[float] = 80_467.0
+#: Two results this close are one place, such as a shop and its building.
+_SAME_PLACE_M: Final[float] = 100.0
+_REMEMBER: Final[timedelta] = timedelta(minutes=10)
+
+#: What someone can travel to. The rest are areas: cities, states, postcodes.
+_KINDS: Final[frozenset[str]] = frozenset({"amenity", "building", "street"})
+
+_RELATIVE = re.compile(
+    r"\b(?:near|nearby|around|close to|closest to|nearest to|next to) "
+    r"(?:me|here|home|work|campus|my \w+|the office)\b"
+)
+_UNIT = re.compile(r"(?:\b(?:apt|apartment|suite|ste|unit)\b|#)\.?\s*\w+", re.IGNORECASE)
+_APOSTROPHES = re.compile("['`\u00b4\u2018\u2019\u201b\u02bc\u2032]")
+#: One spelling for each word that addresses shorten.
+_SHORT: Final[dict[str, str]] = {
+    "street": "st",
+    "avenue": "ave",
+    "boulevard": "blvd",
+    "road": "rd",
+    "drive": "dr",
+    "lane": "ln",
+    "court": "ct",
+    "place": "pl",
+    "parkway": "pkwy",
+    "highway": "hwy",
+    "expressway": "expy",
+    "circle": "cir",
+    "terrace": "ter",
+    "square": "sq",
+    "north": "n",
+    "south": "s",
+    "east": "e",
+    "west": "w",
+    "first": "1st",
+    "second": "2nd",
+    "third": "3rd",
+    "fourth": "4th",
+    "fifth": "5th",
+    "sixth": "6th",
+    "seventh": "7th",
+    "eighth": "8th",
+    "ninth": "9th",
+    "tenth": "10th",
+}
+#: Words that may stand between a name and its city.
+_FILLER: Final[frozenset[str]] = frozenset({"in", "at", "on", "the", "us", "usa"})
+
+
+class PlaceError(ToolError):
+    """The lookup failed. ``str()`` is fixed text that is safe to show."""
+
+
+@dataclass(frozen=True)
+class Location:
+    lat: float
+    lon: float
+
+
+@dataclass(frozen=True)
+class Place:
+    """One result. The text is untrusted, but is one clipped line."""
+
+    #: Name and address, as shown to the user.
+    label: str
+    name: str
+    number: str
+    street: str
+    #: Normalised words of the whole address, with the state's name and code.
+    words: frozenset[str]
+    kind: str
+    confidence: float
+    location: Location = field(repr=False)
+    #: From the point the search was biased to.
+    meters: float
+
+    @property
+    def quoted(self) -> str:
+        return json.dumps(self.label, ensure_ascii=False)
+
+
+# --- comparing text ------------------------------------------------------
+
+
+def _words(text: str) -> list[str]:
+    """Split ``text`` into words that compare equal however they are typed.
+
+    Compatibility forms, case, accents, apostrophes and punctuation don't
+    count, and neither does "Street" against "St".
+    """
+    text = unicodedata.normalize("NFKD", _APOSTROPHES.sub("", text))
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    return [_SHORT.get(word, word) for word in re.findall(r"\w+", text)]
+
+
+def _clean(text: str) -> str:
+    """Put untrusted text on one line, without control characters, clipped."""
+    spaced = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
+    text = " ".join(spaced.split())
+    return text if len(text) <= _MAX_LABEL_CHARS else text[: _MAX_LABEL_CHARS - 1].rstrip() + "…"
+
+
+def _is_address(query: list[str], place: Place) -> bool:
+    """Whether ``query`` starts with the house number and street of ``place``."""
+    number, street = _words(place.number), _words(place.street)
+    if not number or not street:
+        return False
+    return query[: len(number) + len(street)] == number + street
+
+
+def _is_named(query: list[str], place: Place) -> bool:
+    """Whether ``query`` is the name of ``place``, perhaps with where it is.
+
+    A building can be named after its own address. That counts as an address,
+    or an invented house number would be offered back as a name.
+    """
+    if _is_address(query, place):
+        return False
+    name = _words(place.name)
+    if name[:1] == ["the"]:
+        name = name[1:]
+    if query[:1] == ["the"]:
+        query = query[1:]
+    if not name or query[: len(name)] != name:
+        return False
+    return set(query[len(name) :]) <= place.words | _FILLER
+
+
+# --- choosing ------------------------------------------------------------
+
+
+def _meters(a: Location, b: Location) -> float:
+    """Great-circle distance."""
+    lat_a, lat_b = math.radians(a.lat), math.radians(b.lat)
+    half_lat, half_lon = (lat_b - lat_a) / 2, math.radians(b.lon - a.lon) / 2
+    h = math.sin(half_lat) ** 2 + math.cos(lat_a) * math.cos(lat_b) * math.sin(half_lon) ** 2
+    return 2 * 6_371_000 * math.asin(math.sqrt(min(1.0, h)))
+
+
+def _distinct(places: Sequence[Place], *, by_name: bool) -> list[Place]:
+    """Drop results for a place already listed. ``by_name`` keeps neighbours."""
+    kept: list[Place] = []
+    for place in places:
+        if not any(
+            _meters(place.location, other.location) <= _SAME_PLACE_M
+            and (not by_name or _words(place.name) == _words(other.name))
+            for other in kept
+        ):
+            kept.append(place)
+    return kept
+
+
+def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
+    """Return the one place ``text`` means, or up to five to ask about."""
+    query = _words(_UNIT.sub(" ", text))
+    places = sorted(places, key=lambda place: place.meters)
+    addressed = [place for place in places if _is_address(query, place)]
+    named = [place for place in places if _is_named(query, place)]
+    for matches, by_name in ((addressed, False), (named, True)):
+        # A street has no one point to travel to, so it is never accepted.
+        sure = [p for p in matches if p.confidence >= _MIN_CONFIDENCE and p.kind != "street"]
+        sure = _distinct(sure, by_name=by_name)
+        sure = [place for place in sure if place.meters <= _NEARBY_M] or sure
+        if len(sure) == 1:
+            return sure[0]
+        if sure:
+            return tuple(sure[:_MAX_CANDIDATES])
+    if query and query[0][0].isdigit() and not named:
+        # Offering the nearest guesses would repeat an invented house number.
+        raise PlaceError(
+            "Geoapify couldn't confirm that address, so there is no leave-by time. "
+            "Ask the user to check the house number, street and city."
+        )
+    if not places:
+        raise PlaceError(
+            "Geoapify found no place like that in the US, so there is no leave-by time. "
+            "Ask the user for the full name with its city, or the street address."
+        )
+    return tuple(_distinct(named or places, by_name=True)[:_MAX_CANDIDATES])
+
+
+# --- reading the reply ---------------------------------------------------
+
+
+def _number(value: object, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("not a number")
+    if not low <= value <= high:  # also refuses nan
+        raise ValueError("out of range")
+    return float(value)
+
+
+def _text(result: dict[str, Any], key: str) -> str:
+    value = result.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _to_place(result: dict[str, Any], near: Location) -> Place:
+    address = _text(result, "formatted").removesuffix(", United States of America")
+    label = _clean(address.replace('"', "'"))
+    if not label:
+        raise ValueError("no address")
+    location = Location(_number(result["lat"], -90, 90), _number(result["lon"], -180, 180))
+    kind = _text(result, "result_type")
+    where = " ".join([address, _text(result, "state"), _text(result, "state_code")])
+    return Place(
+        label=label,
+        name=_text(result, "name") or (_text(result, "street") if kind == "street" else ""),
+        number=_text(result, "housenumber"),
+        street=_text(result, "street"),
+        words=frozenset(_words(where)),
+        kind=kind,
+        confidence=_number(result["rank"].get("confidence", 0), 0, 1),
+        location=location,
+        meters=_meters(near, location),
+    )
+
+
+def _parse(response: httpx.Response, near: Location) -> list[Place]:
+    """Return the places in the US that someone could travel to."""
+    code = response.status_code
+    if code == 429:
+        raise ToolRateLimitError(_SERVICE)
+    if code in (401, 403):
+        raise ToolUpstreamError(
+            _SERVICE,
+            code,
+            f"it refused the key. The user needs to check {KEY_ENV} in .env, then restart",
+        )
+    if code != 200:
+        raise ToolUpstreamError(_SERVICE, code, "it didn't serve the search")
+    try:
+        # A result that can't be read fails the whole reply: it could be the
+        # second branch that makes the first one ambiguous.
+        return [
+            _to_place(result, near)
+            for result in response.json()["results"]
+            if result.get("country_code") == "us" and result.get("result_type") in _KINDS
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PlaceError("Geoapify sent a reply that couldn't be read.") from None
+
+
+# --- the finder ----------------------------------------------------------
+
+
+class PlaceFinder:
+    """Looks places up, and remembers the last candidates for ten minutes.
+
+    ``client`` returns the commute tool's HTTP client, which that tool
+    closes. Nothing here is written to disk.
+    """
+
+    def __init__(self, key: str, client: Callable[[], httpx.AsyncClient]) -> None:
+        self._key = key
+        self._client = client
+        self._candidates: tuple[Place, ...] = ()
+        self._expires: datetime | None = None
+
+    async def find(
+        self, text: str, near: Location, now: datetime, deadline: float
+    ) -> Place | tuple[Place, ...]:
+        """Return the place ``text`` names, or the candidates to ask about.
+
+        ``now`` must be in UTC. ``deadline`` is on the event loop's clock.
+        """
+        if (chosen := self._recall(text, now)) is not None:
+            return chosen
+        if not _words(text):
+            raise ToolInputError("destination", "must be a place name or an address")
+        if len(text) > _MAX_QUERY_CHARS:
+            raise ToolInputError(
+                "destination", f"must be at most {_MAX_QUERY_CHARS} characters. Shorten it"
+            )
+        if _RELATIVE.search(" ".join(_words(text))):
+            raise ToolInputError(
+                "destination",
+                "must be only the place name. Put home, work or campus in near instead",
+            )
+        self._candidates, self._expires = (), None
+        found = _choose(text, _parse(await self._search(text, near, deadline), near))
+        if isinstance(found, tuple):
+            self._candidates, self._expires = found, now + _REMEMBER
+        return found
+
+    def _recall(self, text: str, now: datetime) -> Place | None:
+        """Return the candidate that ``text`` repeats, if the list is fresh."""
+        if self._expires is None or now >= self._expires:
+            self._candidates, self._expires = (), None
+            return None
+        words = _words(text)
+        chosen = [place for place in self._candidates if _words(place.label) == words]
+        return chosen[0] if len(chosen) == 1 else None
+
+    async def _search(self, text: str, near: Location, deadline: float) -> httpx.Response:
+        params = {
+            "text": text,
+            "filter": "countrycode:us",
+            # Without a bias, Geoapify guesses the country from the IP address.
+            "bias": f"proximity:{near.lon:.6f},{near.lat:.6f}",
+            "limit": str(_RESULTS),
+            "format": "json",
+            "apiKey": self._key,
+        }
+        limit = min(deadline, asyncio.get_running_loop().time() + _SEARCH_TIMEOUT_S)
+        try:
+            async with asyncio.timeout_at(limit):
+                return await self._client().get(_SEARCH_URL, params=params)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            _log.debug("geoapify timed out: %s", type(exc).__name__)
+            raise PlaceError("Geoapify took too long to answer.") from None
+        except httpx.RequestError as exc:
+            # The class name only: the message can quote the request.
+            raise ToolTransportError(_SERVICE, type(exc).__name__) from None

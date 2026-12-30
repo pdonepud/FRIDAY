@@ -81,8 +81,9 @@ def network_attempts(request, monkeypatch):
     monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", "")
     # Likewise, or every ``run()`` test would load yfinance.
     monkeypatch.setenv("FRIDAY_STOCKS_ENABLED", "")
-    # The token is a secret and the locations are real addresses.
+    # The token and key are secrets and the locations are real addresses.
     for name in (
+        "GEOAPIFY_API_KEY",
         "MAPBOX_TOKEN",
         "FRIDAY_HOME_LOCATION",
         "FRIDAY_WORK_LOCATION",
