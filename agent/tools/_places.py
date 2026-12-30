@@ -266,6 +266,19 @@ def _has_street(words: Sequence[str]) -> bool:
     return not _STREET_TYPES.isdisjoint(words[2:6])
 
 
+def _in_name(query: list[str], i: int, place: Place) -> bool:
+    """Whether the number at ``i`` is part of the name of ``place``.
+
+    The question may give only the start of the name: "99 Ranch" is enough for
+    99 Ranch Market, but "99 Oak St" isn't.
+    """
+    name, before = _words(place.name), _flat(query[: i + 1])
+    given = _flat(query[: i + 2])[: len(name)]
+    if len(name) < len(before) or name[: len(given)] != given:
+        return False
+    return not _has_street(name[len(before) - 1 :])
+
+
 def _address_at(text: str, places: Sequence[Place]) -> int | None:
     """Return the token where ``text`` gives a house number and street, if it does.
 
@@ -280,11 +293,9 @@ def _address_at(text: str, places: Sequence[Place]) -> int | None:
             return i
         if any(_is_there(query[i + 1 :], place) for place in places):
             continue  # a ZIP, or a number that ends a name
-        before = _flat(query[: i + 1])
-        names = [_words(place.name) for place in places]
-        if any(n[: len(before)] == before and not _has_street(n[len(before) - 1 :]) for n in names):
+        if any(_in_name(query, i, place) for place in places):
             continue
-        introduced = i == 0 or query[i - 1] in ("at", "in", "on") or len(before) - 1 in commas
+        introduced = i == 0 or query[i - 1] in ("at", "in", "on") or len(_flat(query[:i])) in commas
         if introduced or _has_street(query[i:]):
             return i
     return None
@@ -302,16 +313,19 @@ def _meters(a: Location, b: Location) -> float:
 
 
 def _distinct(places: Sequence[Place], *, by_name: bool) -> list[Place]:
-    """Drop results for a place already listed. ``by_name`` keeps neighbours."""
+    """Keep the surest result for each place, nearest first.
+
+    ``by_name`` keeps neighbours with different names.
+    """
     kept: list[Place] = []
-    for place in places:
+    for place in sorted(places, key=lambda place: -place.confidence):
         if not any(
             _meters(place.location, other.location) <= _SAME_PLACE_M
             and (not by_name or _words(place.name) == _words(other.name))
             for other in kept
         ):
             kept.append(place)
-    return kept
+    return sorted(kept, key=lambda place: place.meters)
 
 
 def _sure(places: Sequence[Place]) -> list[Place]:
@@ -322,18 +336,21 @@ def _sure(places: Sequence[Place]) -> list[Place]:
 def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
     """Return the one place ``text`` means, or up to five to ask about."""
     query = _tokens(text)
-    places = sorted(places, key=lambda place: place.meters)
     addressed = [place for place in places if _after_address(query, place) is not None]
     named = [place for place in places if _is_named(text, place)]
     there = [place for place in addressed if _is_there(query, place)]
-    for matches, by_name in ((there, False), (named, True)):
-        sure = _distinct(_sure(matches), by_name=by_name)
-        sure = [place for place in sure if place.meters <= _NEARBY_M] or sure
-        if len(sure) == 1:
-            return sure[0]
-        if sure:
-            return tuple(sure[:_MAX_CANDIDATES])
     start = _address_at(text, places)
+    if start is not None:
+        named = _sure(named)  # an address that isn't confirmed is never offered
+    # A branch with a low score may still be the one that was meant.
+    venues = [place for place in named if place.kind != "street"]
+    for matches, by_name in ((_sure(there), False), (venues, True)):
+        fits = _distinct(matches, by_name=by_name)
+        fits = [place for place in fits if place.meters <= _NEARBY_M] or fits
+        if len(fits) == 1 and _sure(fits):
+            return fits[0]
+        if fits:
+            return tuple(fits[:_MAX_CANDIDATES])
     if start is not None:
         real = [p for p in _sure(places) if _after_address(query[start:], p) is not None]
         if real:
@@ -341,7 +358,8 @@ def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
             # given. Datasets disagree about both, so the user decides.
             return tuple(_distinct(real, by_name=False)[:_MAX_CANDIDATES])
     first = next((token for token in query if not token.startswith("#")), "")
-    if start is not None or (first[:1].isdigit() and not named):
+    partly = [place for place in places if first in query[:1] and _in_name(query, 0, place)]
+    if start is not None or (first[:1].isdigit() and not named and not partly):
         # Offering the nearest guesses would repeat an invented house number.
         raise PlaceError(
             "Geoapify couldn't confirm that address, so there is no leave-by time. "
@@ -352,7 +370,8 @@ def _choose(text: str, places: list[Place]) -> Place | tuple[Place, ...]:
             "Geoapify found no place like that in the US, so there is no leave-by time. "
             "Ask the user for the full name with its city, or the street address."
         )
-    return tuple(_distinct(named or places, by_name=True)[:_MAX_CANDIDATES])
+    numbered = partly if first[:1].isdigit() else []
+    return tuple(_distinct(named or numbered or places, by_name=True)[:_MAX_CANDIDATES])
 
 
 # --- reading the reply ---------------------------------------------------

@@ -507,6 +507,70 @@ async def test_number_that_starts_no_address_still_asks():
     assert result.content.startswith(_ASK)
 
 
+@pytest.mark.parametrize("query", ["Target", "Target, Springfield"])
+@pytest.mark.parametrize(("sure_north", "offered"), [(0.05, 2), (2, 1)], ids=["near", "far"])
+async def test_branch_with_a_low_score_still_counts(query, sure_north, offered):
+    """The nearest branch scores 0.5; the sure one is farther, or in another region."""
+    services = Services(
+        spot("Target", north=sure_north), spot("Target", "9 Elm Street", confidence=0.5)
+    )
+    result = await ask(services, query)
+    assert result.content.startswith(_ASK)
+    lines = listed(result.content)
+    assert "9 Elm Street" in lines[0]
+    assert len(lines) == offered
+    assert services.routes == []
+
+
+async def test_far_branch_with_a_low_score_is_ignored():
+    far = spot("Target", "9 Elm Street", confidence=0.5, north=2)
+    result = await ask(Services(far, spot("Target")), "Target")
+    assert "STATUS: ON TIME." in result.content
+    assert "500 Oak Street" in result.content
+
+
+async def test_one_place_listed_twice_keeps_the_higher_score():
+    """The doubtful copy is nearer, so it would come first."""
+    copy = spot("Target", confidence=0.5, north=0.0099)
+    result = await ask(Services(copy, spot("Target")), "Target")
+    assert "STATUS: ON TIME." in result.content
+
+
+async def test_low_score_at_a_named_address_is_never_offered():
+    fake = spot("Target", "9 Elm Street", confidence=0.5)
+    result = await ask(Services(spot("Target", north=0.05), fake), "Target, 9 Elm St")
+    assert result.content == _NOT_CONFIRMED
+
+    twin = spot("Target", city="Shelbyville", confidence=0.5, north=0.05)
+    result = await ask(Services(spot("Target"), twin), "Target, 500 Oak St")
+    assert "STATUS: ON TIME." in result.content
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("99 Ranch", "99 Ranch Market"),
+        ("99 Ranch, Springfield", "99 Ranch Market"),
+        ("24 Hour", "24 Hour Fitness"),
+    ],
+)
+async def test_start_of_a_name_with_a_number_is_offered(query, name):
+    services = Services(spot(name), spot("Cafe Uno", "9 Elm Street"))
+    result = await ask(services, query)
+    assert result.content.startswith(_ASK)
+    [line] = listed(result.content)
+    assert name in line
+    assert services.routes == []
+
+
+@pytest.mark.parametrize("query", ["99 Oak Street", "99 Oak", "99999 Oak Street", "99999"])
+async def test_name_with_a_number_does_not_excuse_an_address(query):
+    fake = spot("99999 Oak Street", "99999 Oak Street", confidence=0.5)
+    result = await ask(Services(spot("99 Ranch Market", "9 Elm Street"), fake), query)
+    assert result.is_error
+    assert result.content == _NOT_CONFIRMED
+
+
 async def test_business_with_its_whole_address():
     services = Services(spot("Target"), spot("Target", "9 Elm Street", north=0.02))
     result = await ask(services, "Target, 9 Elm St, Springfield")
