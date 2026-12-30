@@ -525,7 +525,6 @@ async def test_request_sends_longitude_first():
     ("inp", "message"),
     [
         ({}, "destination is required: home, work, campus"),
-        ({"destination": "airport"}, "destination must be one of: home, work, campus"),
         ({"destination": 3}, "destination must be one of: home, work, campus"),
         (
             {"destination": "home"},
