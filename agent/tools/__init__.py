@@ -16,21 +16,27 @@ from agent.tools._errors import (
     ToolError,
     ToolInputError,
     ToolRateLimitError,
+    ToolRefusedError,
     ToolRoundInvariantError,
+    ToolTimeLimitError,
     ToolTransportError,
     ToolUpstreamError,
 )
+from agent.tools._jobs import JobAccess
 from agent.tools._registry import Tool, ToolRegistry, ToolResult, ToolSpec
 
 __all__ = [
+    "JobAccess",
     "Tool",
     "ToolError",
     "ToolInputError",
     "ToolRateLimitError",
+    "ToolRefusedError",
     "ToolRegistry",
     "ToolResult",
     "ToolRoundInvariantError",
     "ToolSpec",
+    "ToolTimeLimitError",
     "ToolTransportError",
     "ToolUpstreamError",
 ]
