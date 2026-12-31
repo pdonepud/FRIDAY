@@ -149,6 +149,32 @@ async def test_every_gap_makes_it_incomplete_and_keeps_the_items(events, end):
     assert [item.title for item in reading.items] == ["Lab 4"]
 
 
+@pytest.mark.parametrize("start", ["99991231", "00010101T000000Z"], ids=["date", "timed"])
+async def test_due_time_out_of_range_is_unreadable_and_keeps_the_others(start):
+    """The date's 11:59 PM is past year 9999 in UTC; the time is before year 1 in Pacific."""
+    reading = await read(event("assignment-9", "Far off [A]", start), LAB)
+    assert not reading.complete
+    assert reading.gaps == ("1 feed entries couldn't be read",)
+    assert [item.deadline_id for item in reading.items] == ["event-assignment-7@2026-12-29T07:59"]
+
+
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        ("99991230", "event-assignment-9@9999-12-31T07:59"),
+        ("99991231T235959Z", "event-assignment-9@9999-12-31T23:59"),
+    ],
+    ids=["date", "timed"],
+)
+async def test_last_due_time_in_range_is_accepted(start, expected):
+    reading = await read(event("assignment-9", "Far off [A]", start), LAB)
+    assert reading.complete
+    assert [item.deadline_id for item in reading.items] == [
+        expected,
+        "event-assignment-7@2026-12-29T07:59",
+    ]
+
+
 async def test_failures_are_typed():
     with pytest.raises(CanvasUnreadableError, match="didn't return a calendar"):
         await CanvasDueSoon(_URL, transport=serving(b"<html>")).read({})

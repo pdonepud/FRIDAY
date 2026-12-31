@@ -248,7 +248,7 @@ def _unfolded_lines(body: bytes) -> Iterator[bytes]:
 
 
 def _to_item(entry: Mapping[str, tuple[str, str]], host: str) -> CanvasDeadline | None:
-    """Build the record, or ``None`` if the title or date can't be read."""
+    """Build the record, or ``None`` if the title or date can't be used."""
     due = _parse_due(*entry.get("DTSTART", ("", "")))
     summary = _unescape(entry.get("SUMMARY", ("", ""))[1])
     match = _COURSE_SUFFIX.fullmatch(summary)
@@ -257,9 +257,14 @@ def _to_item(entry: Mapping[str, tuple[str, str]], host: str) -> CanvasDeadline 
     if due is None or not title:
         return None
     course = _clean(course, _MAX_COURSE_CHARS) if course else None
-    return CanvasDeadline(
+    item = CanvasDeadline(
         title, course or None, due, _assignment_url(entry, host), _source_id(entry["UID"][1])
     )
+    try:
+        item.due_at.astimezone(UTC)  # deadline_id needs it
+    except OverflowError:  # 9999-12-31 at 11:59 PM Pacific is in year 10000
+        return None
+    return item
 
 
 def _source_id(uid: str) -> str:
