@@ -23,7 +23,6 @@ from agent.tools import (
 from agent.tools._jobs import count_request
 from agent.tools._registry import _TOOL_RESULT_CAP_TOKENS
 from agent.tools.canvas import FEED_URL_ENV, CanvasDueSoon, canvas_tools
-from agent.tools.commute import CommuteDeparture
 from agent.tools.stocks import StockQuote
 from tests.test_canvas import _ENV, _NOW, _SECRET, _URL, LAB, calendar
 
@@ -122,9 +121,9 @@ async def test_dispatch_is_unchanged_by_the_job_rules(changes):
     assert await ToolRegistry([tool], {}).dispatch("fake", {}) == ToolResult("ran")
 
 
-@pytest.mark.parametrize("tool_type", [StockQuote, CommuteDeparture])
+@pytest.mark.parametrize("tool_type", [StockQuote])
 def test_tools_that_are_not_ready_for_jobs(tool_type):
-    """Stocks is finance and doesn't use httpx. Commute gets its own PR."""
+    """Stocks is finance and doesn't use httpx."""
     assert not hasattr(tool_type, "read")
 
 
