@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time as real_time
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -777,7 +778,7 @@ async def test_stopping_cancels_the_job_and_lets_a_restart_take_its_run(rig, clo
     await rig.start(wait=wait)
     with pytest.raises(asyncio.CancelledError):
         await rig.engine.run()
-    assert wait.calls == [(1, 60.0), (1, 1.0)]
+    assert wait.calls == [(1, 60.0), (1, 0.5)]
     assert rig.engine._running.task.cancelled()
     await rig.start()
     await rig.step()
@@ -792,8 +793,43 @@ async def test_stopping_does_not_wait_for_a_job_that_ignores_it(rig, clock):
     await rig.start(wait=wait)
     with pytest.raises(asyncio.CancelledError):
         await rig.engine.run()
-    assert wait.calls[-1] == (1, 1.0)
+    assert wait.calls[-1] == (1, 0.5)
     assert rig.query("SELECT * FROM instances") == []
+
+
+@pytest.mark.parametrize("during_tick", [False, True])
+async def test_stopping_with_a_locked_store_takes_at_most_a_second(rig, clock, during_tick):
+    """The worst case: the job ignores it too. Measured in real time."""
+    job = rig.job(rig.ignore_cancellation(), JobResult())
+    await rig.start()
+    if during_tick:
+        await rig.tick()
+    other = sqlite3.connect(rig.path, isolation_level=None)
+    if during_tick:
+        other.execute("BEGIN IMMEDIATE")
+    running = asyncio.create_task(rig.engine.run())
+    if during_tick:
+        await asyncio.sleep(0.05)  # the tick is waiting for the lock
+    else:
+        while rig.engine._expected_at is None:  # until the first tick is over
+            await asyncio.sleep(0.01)
+        other.execute("BEGIN IMMEDIATE")
+
+    started = real_time.perf_counter()
+    running.cancel()
+    await asyncio.wait([running])
+    took = real_time.perf_counter() - started
+    other.close()
+    assert running.cancelled()
+    assert took < 1.0
+    assert len(rig.query("SELECT * FROM instances")) == 1  # it gave up on releasing
+
+    await rig.start()
+    await rig.pass_time(3 * MINUTE)
+    assert len(job.runs) == 1  # the claim still holds
+    await rig.pass_time(MINUTE)
+    assert len(job.runs) == 2
+    assert rig.statuses() == ["ok"]
 
 
 async def test_a_result_that_cannot_be_stored_does_not_spin(rig, clock, monkeypatch):

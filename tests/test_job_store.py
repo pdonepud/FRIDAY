@@ -322,6 +322,21 @@ async def test_a_locked_database_is_only_busy(store, path, monkeypatch, capsys):
     await store.beat(T0)
 
 
+@pytest.mark.parametrize("lock", ["BEGIN IMMEDIATE", "BEGIN"])
+async def test_a_short_lock_is_waited_out(store, path, monkeypatch, lock):
+    """A writer holds up the start of a transaction, a reader its end."""
+    monkeypatch.setattr(job_store, "_LOCK_STEP_S", 0.01)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute(lock)
+    holder.execute("SELECT * FROM jobs").fetchall()
+    beat = asyncio.create_task(store.beat(T0 + DAY))
+    await asyncio.sleep(0.1)  # several steps
+    assert not beat.done()
+    holder.close()
+    await beat
+    assert query(path, "SELECT beat_at FROM instances") == [((T0 + DAY).isoformat(),)]
+
+
 def test_conversation_and_memory_work_with_a_damaged_job_store(tmp_path):
     """A real ``run()`` in text mode. #168 repeats this with the heartbeat on."""
     script = textwrap.dedent(

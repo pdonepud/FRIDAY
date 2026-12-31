@@ -60,8 +60,10 @@ _FAILURES_BEFORE_NOTICE: Final[int] = 3
 #: How long a cancelled job may take to end before it is abandoned.
 _CANCEL_GRACE_S: Final[float] = 5.0
 
-#: The same when the heartbeat is stopped.
-_STOP_GRACE_S: Final[float] = 1.0
+#: The same when the heartbeat is stopped. Stopping may take 1 second in
+#: all. The rest is for the database: a call that was under way, then the
+#: release of the claims.
+_STOP_GRACE_S: Final[float] = 0.5
 
 #: A tick this late means that the event loop stood still, for example
 #: while the laptop slept.
@@ -347,7 +349,10 @@ class Heartbeat:
         return delay
 
     async def _stop(self) -> None:
-        """Cancel what is running, and free this process's claims."""
+        """Cancel what is running, and free this process's claims.
+
+        Takes at most about a second, whatever the job or the database does.
+        """
         tasks = [*self._stuck.values()]
         if self._running is not None:
             tasks.append(self._running.task)
@@ -356,9 +361,9 @@ class Heartbeat:
             task.cancel()
         if tasks:
             await self._wait(tasks, _STOP_GRACE_S)
-        # If this fails, the claims expire by themselves.
+        # If the database is locked, the claims expire by themselves.
         with contextlib.suppress(JobStoreError):
-            await self._store.release()
+            await self._store.release(wait_for_lock=False)
 
     # -- The running job ---------------------------------------------------
 
