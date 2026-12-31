@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import aiosqlite
 import pytest
 
+from agent.job_store import default_job_db_path
 from agent.memory import add_memory, bootstrap_db, get_memory
 
 # -----------------------------------------------------------------
@@ -756,6 +757,23 @@ async def test_export_refuses_memory_db_via_relative_path(tmp_path, monkeypatch,
     captured = capsys.readouterr()
     assert rc == 1
     assert "refusing to export over FRIDAY's own data file" in captured.err
+
+
+@pytest.mark.parametrize("exists", [True, False])
+@pytest.mark.parametrize("relative", [True, False])
+async def test_export_refuses_jobs_db(monkeypatch, capsys, exists, relative):
+    """#165: also before it exists, or FRIDAY would later find JSONL there."""
+    path = default_job_db_path()
+    if exists:
+        path.write_bytes(b"ORIGINAL")
+    monkeypatch.chdir(path.parent)
+    target = "./jobs.db" if relative else str(path)
+
+    rc = await _run_cli(["memory", "export", target, "--force"])
+
+    assert rc == 1
+    assert "refusing to export over FRIDAY's own data file" in capsys.readouterr().err
+    assert (path.read_bytes() if exists else path.exists()) == (b"ORIGINAL" if exists else False)
 
 
 # =================================================================
