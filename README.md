@@ -78,6 +78,9 @@ python -m agent                # talk to it
 | `python -m agent memory search <words>` | Search its memory |
 | `python -m agent memory forget <id>` | Delete one memory |
 | `python -m agent memory export <file>` | Save all memories as JSONL |
+| `python -m agent notices list` | Show reminders and other notices (`--all` includes dismissed ones) |
+| `python -m agent notices dismiss <id>` | Hide a notice; nothing is deleted |
+| `python -m agent notices restore <id>` | Undo a dismissal, for up to 30 days |
 
 ---
 
@@ -163,11 +166,11 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   you or FRIDAY say in it.
 
 **Scheduled checks** (Tier 6) are off unless `FRIDAY_HEARTBEAT_ENABLED` is
-`1`. They run only while FRIDAY is open. There are no checks yet, so turning
-it on changes nothing you can see. Their state is in `jobs.db` in FRIDAY's
-data folder. If that file is damaged, in use or from a newer version, a
-`[jobs]` line says so and everything else works. With checks on, FRIDAY exits
-at most 10 seconds after Ctrl+C, even if one is stuck.
+`1`. They run only while FRIDAY is open. There are no checks yet, so for
+now turning it on only lets you ask FRIDAY about her notices. Their state is
+in `jobs.db` in FRIDAY's data folder. If that file is damaged, in use or from
+a newer version, a `[jobs]` line says so and everything else works. With
+checks on, FRIDAY exits at most 10 seconds after Ctrl+C, even if one is stuck.
 
 Travel times and place search are
 [Powered by Geoapify](https://www.geoapify.com/), with data
