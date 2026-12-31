@@ -484,6 +484,21 @@ async def test_missed_runs(store, path):
     assert await store.record_missed("due_soon", T0 + DAY, T0)
 
 
+async def test_a_missed_run_that_had_failed_can_leave_a_notice(store, path):
+    source = {"failed_source": "canvas"}
+    assert await store.record_missed("due_soon", T0, T0, **source) == "missed"
+    for day in (1, 2):
+        run = await store.claim_run("due_soon", T0 + day * DAY, T0)
+        await store.finish_run(run, "retry", T0, error_class="Down")
+    assert await store.record_missed("due_soon", T0 + DAY, T0) == "missed"
+    assert await store.list_notices() == []
+    assert await store.record_missed("due_soon", T0 + 2 * DAY, T0, **source) == "failed"
+    # Closed already, so there is nothing more to say.
+    assert await store.record_missed("due_soon", T0 + 2 * DAY, T0, **source) is None
+    (notice,) = await store.list_notices()
+    assert (notice.kind, notice.source, notice.code) == ("source_failed", "canvas", "Down")
+
+
 async def test_jobs(store):
     await store.set_next_run("due_soon", T0)
     await store.register_job("due_soon")

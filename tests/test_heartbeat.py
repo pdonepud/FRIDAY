@@ -199,11 +199,14 @@ def reminder(source_id="event-assignment-1"):
 
 def occurrences(schedule, start, end):
     """Every scheduled time that a clock ticking each minute would see."""
-    seen, now = [], start
+    seen, now, announced = [], start, None
     while now < end:
         latest = schedule.latest(now)
         assert latest <= now < schedule.following(now)
         if latest not in seen:
+            # The engine stores this right after a run.
+            assert announced in (None, latest)
+            announced = schedule.following(latest)
             seen.append(latest)
         now += MINUTE
     return [time_ for time_ in seen if time_ > start]
@@ -286,10 +289,12 @@ async def test_a_new_job_runs_at_once_if_its_window_is_open(rig, clock):
     assert state.next_run == pacific(2030, 1, 9, 7)
 
 
-async def test_a_new_job_whose_window_has_closed_waits_and_missed_nothing(rig, clock):
+@pytest.mark.parametrize("day_only", [False, True])
+async def test_a_new_job_whose_window_has_closed_waits_and_missed_nothing(rig, clock, day_only):
     clock.time = pacific(2030, 1, 8, 15)
-    job = rig.job(schedule=MORNING)
+    job = rig.job(schedule=MORNING, day_only=day_only)
     await rig.start()
+    await rig.step()
     await rig.step()
     assert job.runs == []
     assert rig.statuses() == []
@@ -318,6 +323,9 @@ async def test_after_a_long_sleep_a_run_that_is_too_late_is_missed(rig, clock):
     assert rig.statuses() == ["ok", "missed", "missed"]
     state = await rig.store.get_job("check")
     assert (state.last_outcome, state.next_run) == ("missed", pacific(2030, 1, 12, 7))
+    # Nothing was tried, so no source failed.
+    assert rig.failure_notices() == []
+    assert rig.signals == 0
 
 
 async def test_after_a_restart_a_run_is_not_repeated(rig, clock):
@@ -410,6 +418,36 @@ async def test_changing_the_time_of_a_day_only_job_keeps_todays_run(rig, clock):
     assert len(job.runs) == 1
 
 
+async def test_moving_a_day_only_job_earlier_keeps_todays_run(rig, clock):
+    clock.time = pacific(2030, 1, 7, 7)
+    rig.job(schedule=MORNING, day_only=True)
+    await rig.start()
+    await rig.step()
+    rig.jobs.clear()
+    job = rig.job(schedule=Daily(time(6), useful_for=5 * HOUR), day_only=True)
+    clock.time = pacific(2030, 1, 8, 6, 5)
+    await rig.start()
+    await rig.step()
+    assert job.runs == [pacific(2030, 1, 8, 6, 5)]
+    # Not again at the old time, and the next one is at the new time.
+    await rig.pass_time(DAY, by=5 * MINUTE)
+    assert job.runs == [pacific(2030, 1, 8, 6, 5), pacific(2030, 1, 9, 6)]
+    assert rig.statuses() == ["ok", "ok", "ok"]
+
+
+async def test_a_job_that_keeps_hanging_does_not_starve_the_others(rig, clock):
+    # Each is due again by the time it has reached its limit.
+    first = rig.job(hang, job_id="first", schedule=Every(MINUTE))
+    second = rig.job(hang, job_id="second", schedule=Every(MINUTE))
+    third = rig.job(job_id="third", source="other")
+    await rig.start()
+    await rig.step()
+    await rig.pass_time(4 * MINUTE)
+    assert len(third.runs) == 1
+    assert len(first.runs) >= 2
+    assert len(second.runs) >= 2
+
+
 async def test_two_engines_run_a_job_once(rig, clock):
     job = rig.job(hang)
     await rig.start()
@@ -492,6 +530,7 @@ async def test_one_notice_per_source_until_it_works_again(rig, clock):
     await rig.pass_time(HOUR, by=5 * MINUTE)
     assert rig.query("SELECT recovered FROM notices") == [(1,)]
     job.script = [SourceError("Down")]
+    rig.jobs[1].run.script = [SourceError("Down")]
     await rig.pass_time(2 * HOUR, by=10 * MINUTE)
     assert len(rig.failure_notices()) == 2
 
@@ -518,6 +557,77 @@ async def test_a_daily_run_that_is_given_up_is_reported(rig, clock):
     assert rig.failure_notices() == [("canvas", "Down")]
 
 
+@pytest.mark.parametrize("day_only", [False, True])
+@pytest.mark.parametrize(
+    "wake, statuses",
+    [
+        (pacific(2030, 1, 8, 12), ["missed"]),
+        # The next day's run doesn't make up for this one.
+        (pacific(2030, 1, 9, 7), ["missed", "ok"]),
+    ],
+)
+async def test_a_daily_retry_that_never_came_is_reported(rig, clock, day_only, wake, statuses):
+    clock.time = pacific(2030, 1, 8, 11, 57)
+    rig.job(SourceError("Down"), JobResult(), schedule=MORNING, day_only=day_only)
+    await rig.start()
+    await rig.step()
+    assert rig.statuses() == ["retry"]
+    assert rig.failure_notices() == []
+    rig.sleep(wake - clock.time)
+    await rig.step()
+    assert rig.statuses() == statuses
+    assert rig.failure_notices() == [("canvas", "Down")]
+    assert rig.signals == 1
+    await rig.pass_time(5 * MINUTE)
+    assert len(rig.failure_notices()) == 1
+    assert rig.signals == 1
+
+
+@pytest.mark.parametrize(
+    "script, notices",
+    [
+        ([SourceError("Down"), hang], [("canvas", "Down")]),
+        ([hang], []),  # cut off, but it never failed
+    ],
+)
+async def test_a_daily_run_cut_off_and_then_too_late(rig, clock, script, notices):
+    clock.time = pacific(2030, 1, 8, 11, 50)
+    rig.job(*script, schedule=MORNING)
+    await rig.start()
+    await rig.step()
+    if len(script) > 1:
+        rig.sleep(2 * MINUTE)
+        await rig.tick()
+    rig.sleep(HOUR)
+    await rig.start()  # after a crash
+    await rig.step()
+    assert rig.statuses() == ["missed"]
+    assert rig.failure_notices() == notices
+
+
+async def test_a_result_that_came_too_late_does_not_clear_a_notice(rig, clock):
+    finish = asyncio.Event()
+
+    async def slow():
+        await finish.wait()
+        return JobResult()
+
+    rig.job(slow, SourceError("LinkExpired", needs_user=True))
+    await rig.start()
+    await rig.tick()
+    first = rig.engine
+    # It stands still for so long that another engine takes over its run.
+    rig.sleep(10 * MINUTE)
+    await rig.start()
+    await rig.step()
+    assert rig.failure_notices() == [("canvas", "LinkExpired")]
+    finish.set()
+    await turn_loop()
+    await first.tick(clock.now())
+    assert rig.statuses() == ["failed"]
+    assert rig.query("SELECT recovered FROM notices") == [(0,)]
+
+
 async def test_a_retry_that_a_newer_run_replaces_is_closed(rig, clock):
     rig.job(SourceError("Down"), JobResult())
     await rig.start()
@@ -526,6 +636,7 @@ async def test_a_retry_that_a_newer_run_replaces_is_closed(rig, clock):
     rig.sleep(3 * HOUR)
     await rig.step()
     assert rig.statuses() == ["missed", "ok"]
+    assert rig.failure_notices() == []
 
 
 async def test_a_failing_job_waits_for_its_next_run_if_that_is_sooner(rig, clock):

@@ -450,9 +450,19 @@ class JobStore:
             return True
 
     async def record_missed(
-        self, job_id: str, scheduled: datetime, now: datetime, *, next_run: datetime | None = None
-    ) -> bool:
-        """Record a run as too late to be useful. False if it isn't free."""
+        self,
+        job_id: str,
+        scheduled: datetime,
+        now: datetime,
+        *,
+        next_run: datetime | None = None,
+        failed_source: str | None = None,
+    ) -> Literal["missed", "failed"] | None:
+        """Record a run as too late to be useful. None if it isn't free.
+
+        ``failed_source`` adds a failure notice for that source if the run
+        was tried before and failed. The answer is then "failed".
+        """
         async with _transaction(self._path) as db:
             day_only = await _is_day_only(db, job_id)
             key = _stamp(scheduled, day_only)
@@ -461,7 +471,7 @@ class JobStore:
             )
             # A retry that isn't due yet can still be given up on.
             if row is not None and row["status"] != "retry" and not await _can_take(db, row, now):
-                return False
+                return None
             await db.execute(
                 "INSERT INTO runs (job_id, run_key, day_only, status, finished) "
                 "VALUES (?, ?, ?, 'missed', ?) ON CONFLICT (job_id, run_key) DO UPDATE "
@@ -472,7 +482,11 @@ class JobStore:
             await db.execute("UPDATE jobs SET last_outcome = 'missed' WHERE job_id = ?", (job_id,))
             if next_run is not None:
                 await _set_next_run(db, job_id, next_run)
-            return True
+            if failed_source is None or row is None or row["error_class"] is None:
+                return "missed"
+            notice = NewNotice.source_failed(source=failed_source, code=row["error_class"])
+            await _add_notice(db, row, notice, _stamp(now, day_only))
+            return "failed"
 
     # -- Notices -----------------------------------------------------------
 

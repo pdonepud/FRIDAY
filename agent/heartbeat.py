@@ -284,6 +284,8 @@ class Heartbeat:
         self._store = store
         self._clock = clock
         self._jobs = tuple(jobs)
+        #: Where the next search for a due job begins.
+        self._next_job = 0
         self._on_notices = on_notices
         self._wait = wait
         self._registered = False
@@ -421,10 +423,12 @@ class Heartbeat:
             notices=result.notices,
             item_count=result.item_count,
         )
+        if not stored:
+            return  # another engine took over the run, and its result counts
         # Only now: a result that is refused counts as a failure, and must
         # not clear the way for another notice each time.
         self._recovered.add(run.job.source)
-        if stored and result.notices:
+        if result.notices:
             self._signal()
 
     async def _store_failure(self, run: _Run, code: str, needs_user: bool, now: datetime) -> None:
@@ -435,8 +439,7 @@ class Heartbeat:
         following = schedule.following(run.scheduled)
         useful_until = schedule.useful_until(run.scheduled)
         retry = not needs_user and now + delay < min(useful_until, following)
-        # Given up with nothing taking over: a daily run that won't come.
-        lost = not retry and useful_until < following
+        lost = not retry and _leaves_a_gap(schedule, run.scheduled)
 
         try:
             notice = NewNotice.source_failed(source=job.source, code=code)
@@ -476,8 +479,14 @@ class Heartbeat:
     # -- Starting ----------------------------------------------------------
 
     async def _start_due(self, now: datetime) -> None:
-        """Start the first job that is due and can be claimed."""
-        for job in self._jobs:
+        """Start the next job that is due and can be claimed.
+
+        The search begins after the job that started last. Otherwise one that
+        is always due again would keep the jobs after it from running.
+        """
+        count = len(self._jobs)
+        for index in [(self._next_job + offset) % count for offset in range(count)]:
+            job = self._jobs[index]
             stuck = self._stuck.get(job.job_id)
             if stuck is not None:
                 if not stuck.done():
@@ -493,6 +502,7 @@ class Heartbeat:
             task.add_done_callback(_discard_error)
             limit_at = self._clock.monotonic() + job.time_limit_s
             self._running = _Run(job, scheduled, run_id, task, limit_at)
+            self._next_job = index + 1
             return
 
     async def _due(self, job: Job, now: datetime) -> datetime | None:
@@ -501,24 +511,25 @@ class Heartbeat:
         following = _whole_second(job.schedule.following(now))
         state = await self._store.get_job(job.job_id)
         pending = None if state is None else state.next_run
+        # A day-only run is stored under its date. If the time of day was
+        # changed, both are the same run, and it is still to come.
+        same_run = (
+            pending is not None and job.day_only and _pacific_date(pending) == _pacific_date(latest)
+        )
         # A next run later than ``following`` was set by a clock that was
         # ahead. The latest one is tried instead, and the store knows if it
         # has been done.
-        if pending is not None and latest < pending <= following:
+        if pending is not None and latest < pending <= following and not same_run:
             return None
 
-        if pending is not None and pending < latest:
-            # A day-only run is stored under its date. If the time of day
-            # was changed, both are the same run, and it is still to come.
-            same_run = job.day_only and _pacific_date(pending) == _pacific_date(latest)
-            if not same_run:
-                await self._store.record_missed(job.job_id, pending, now)
+        if pending is not None and pending < latest and not same_run:
+            await self._give_up(job, pending, now)
 
         if now >= job.schedule.useful_until(latest):
             if pending is None:  # a new job hasn't missed anything
                 await self._store.set_next_run(job.job_id, following)
             else:
-                await self._store.record_missed(job.job_id, latest, now, next_run=following)
+                await self._give_up(job, latest, now, next_run=following)
             return None
 
         retry_of, retry_at = self._retries.get(job.job_id, (None, 0.0))
@@ -527,6 +538,25 @@ class Heartbeat:
         if pending != latest:
             await self._store.set_next_run(job.job_id, latest)
         return latest
+
+    async def _give_up(
+        self, job: Job, scheduled: datetime, now: datetime, *, next_run: datetime | None = None
+    ) -> None:
+        """Close a run that is too late, and tell the user if it had failed."""
+        source = job.source if _leaves_a_gap(job.schedule, scheduled) else None
+        closed = await self._store.record_missed(
+            job.job_id, scheduled, now, next_run=next_run, failed_source=source
+        )
+        if closed == "failed":
+            self._signal()
+
+
+def _leaves_a_gap(schedule: Schedule, scheduled: datetime) -> bool:
+    """Whether a run that is given up has no newer one to take over at once.
+
+    True for a daily run that won't come.
+    """
+    return schedule.useful_until(scheduled) < schedule.following(scheduled)
 
 
 def _whole_second(value: datetime) -> datetime:
