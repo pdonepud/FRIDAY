@@ -406,12 +406,17 @@ class JobStore:
         notices: Sequence[NewNotice] = (),
         item_count: int | None = None,
         error_class: str | None = None,
+        recovered_source: str | None = None,
     ) -> bool:
         """End a claimed run and store everything it produced at once.
 
         Returns False, storing nothing, if the claim was lost. A day-only
         job keeps its retry time in memory, so ``retry_at`` is refused.
+        ``recovered_source`` allows a new failure notice the next time that
+        source fails.
         """
+        if recovered_source is not None and outcome != "ok":
+            raise ValueError("recovered_source is only for a run that worked")
         if error_class is not None:
             _identifier(error_class)
         async with _transaction(self._path) as db:
@@ -445,6 +450,12 @@ class JobStore:
             )
             if next_run is not None:
                 await _set_next_run(db, run["job_id"], next_run)
+            if recovered_source is not None:
+                await db.execute(
+                    "UPDATE notices SET recovered = 1 "
+                    "WHERE kind = 'source_failed' AND source = ? AND recovered = 0",
+                    (recovered_source,),
+                )
             for notice in notices:
                 await _add_notice(db, run, notice, stamp)
             return True
@@ -574,16 +585,6 @@ class JobStore:
                 )
                 changed += 1
             return changed
-
-    async def mark_source_recovered(self, source: str) -> bool:
-        """Allow a new failure notice the next time ``source`` fails."""
-        async with _transaction(self._path) as db:
-            cursor = await db.execute(
-                "UPDATE notices SET recovered = 1 "
-                "WHERE kind = 'source_failed' AND source = ? AND recovered = 0",
-                (source,),
-            )
-            return cursor.rowcount == 1
 
     async def _close(
         self, notice_id: int, now: datetime, status: NoticeStatus, allowed: str

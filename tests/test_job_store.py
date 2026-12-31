@@ -591,8 +591,15 @@ async def test_one_notice_per_failing_source(store, path):
     await store.cleanup(T0 + 365 * DAY)
     assert await add(store, failed) == []
 
-    assert await store.mark_source_recovered("canvas")
-    assert not await store.mark_source_recovered("canvas")
+    run = await store.claim_run("due_soon", T0 + DAY, T0)
+    works = {"recovered_source": "canvas"}
+    with pytest.raises(ValueError, match="worked"):
+        await store.finish_run(run, "failed", T0, **works)
+    # A result that is refused doesn't count as a success.
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.finish_run(run, "ok", T0, notices=[NewNotice("briefing")], **works)
+    assert await add(store, failed) == []
+    assert await store.finish_run(run, "ok", T0, **works)
     assert len(await add(store, failed)) == 1
 
 

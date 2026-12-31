@@ -101,7 +101,10 @@ class SystemClock:
 
 
 class Schedule(Protocol):
-    """When a job runs. Must depend on nothing but its arguments."""
+    """When a job runs. Must depend on nothing but its arguments.
+
+    Times are in whole seconds, because that is what the store keeps.
+    """
 
     def latest(self, now: datetime) -> datetime:
         """The last scheduled time at or before ``now``."""
@@ -133,6 +136,8 @@ class Daily:
             raise ValueError("at is always Pacific time, so it takes no zone")
         if self.useful_for <= timedelta(0):
             raise ValueError("useful_for must be positive")
+        if self.at.microsecond or self.useful_for.microseconds:
+            raise ValueError("at and useful_for must be in whole seconds")
 
     def latest(self, now: datetime) -> datetime:
         today = _pacific_date(now)
@@ -150,7 +155,8 @@ class Daily:
     def _on(self, day: date) -> datetime:
         # UTC, because Python ignores the clock change when it compares or
         # adds to times that share a zone.
-        return datetime.combine(day, self.at, tzinfo=_PACIFIC).astimezone(UTC)
+        # Fold 0 is the first of two equal times, and later for a skipped one.
+        return datetime.combine(day, self.at.replace(fold=0), _PACIFIC).astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,8 @@ class Every:
     def __post_init__(self) -> None:
         if self.interval < BEAT_INTERVAL:
             raise ValueError("interval is shorter than the time between two checks")
+        if self.interval.microseconds:
+            raise ValueError("interval must be in whole seconds")
 
     def latest(self, now: datetime) -> datetime:
         epoch = datetime(1970, 1, 1, tzinfo=UTC)
@@ -295,8 +303,6 @@ class Heartbeat:
         #: Retries of day-only jobs, whose times may not be stored: the
         #: scheduled time and the monotonic time to wait for.
         self._retries: dict[str, tuple[datetime, float]] = {}
-        #: Sources that worked, until the store knows.
-        self._recovered: set[str] = set()
         self._expected_at: float | None = None
 
     async def run(self) -> str:
@@ -337,9 +343,6 @@ class Heartbeat:
                     await self._store.register_job(job.job_id, day_only=job.day_only)
                 self._registered = True
             await self._settle(now)
-            # Before another job starts: later, it could clear the notice of
-            # a newer failure.
-            await self._report_recovered()
             if self._running is None:
                 await self._start_due(now)
 
@@ -422,13 +425,9 @@ class Heartbeat:
             next_run=run.job.schedule.following(run.scheduled),
             notices=result.notices,
             item_count=result.item_count,
+            recovered_source=run.job.source,
         )
-        if not stored:
-            return  # another engine took over the run, and its result counts
-        # Only now: a result that is refused counts as a failure, and must
-        # not clear the way for another notice each time.
-        self._recovered.add(run.job.source)
-        if result.notices:
+        if stored and result.notices:
             self._signal()
 
     async def _store_failure(self, run: _Run, code: str, needs_user: bool, now: datetime) -> None:
@@ -464,11 +463,6 @@ class Heartbeat:
         _log.info("job %s failed: %s", job.job_id, notice.code)
         if stored and tell:
             self._signal()
-
-    async def _report_recovered(self) -> None:
-        for source in tuple(self._recovered):
-            await self._store.mark_source_recovered(source)
-            self._recovered.discard(source)
 
     def _signal(self) -> None:
         try:
