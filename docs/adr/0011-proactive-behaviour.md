@@ -99,6 +99,7 @@ The user can ask about a notice in an ordinary turn. Notices are not added to th
 - Runs keep outcome codes, counts and error class names. They never keep messages, URLs or fetched text.
 - A Canvas notice keeps only what it needs: title, course, due time and source ID. It never keeps the feed URL.
 - Travel times and leave-by times are not stored, and neither is a schedule from which one could be worked out. This holds whichever routing provider is used (#161). They are fetched again when needed.
+- That covers the briefing's own times, because on a van day they would give the leave-by time away. For that day, job state holds only a fixed check time as the next run, and records the last run and the notice's times by date alone. The exact briefing time is kept in memory and worked out again after a restart.
 - Coordinates, addresses, tokens and keys never appear in job state, notices or logs.
 - Text from a source is cleaned of control characters before it is printed.
 - Finished runs, and notices that were dismissed, expired or missed, are removed after 30 days. Notices still waiting to be announced are kept.
@@ -112,7 +113,7 @@ The user can ask about a notice in an ordinary turn. Notices are not added to th
 
 **11. Tier 6 has two jobs.**
 
-- **Due-soon reminder.** One per Canvas deadline, 4 hours before it. Canvas sends some deadlines as a date with no time. Those count as 11:59 PM Pacific on that date, for the reminder time, for urgency and for whether the deadline has passed. If Canvas later sends 11:59 PM itself, it is still the same deadline. If the reminder time falls in quiet hours, the reminder comes just before they start. Many deadlines are at 11:59 PM, so a plain "24 hours before" would land in quiet hours nearly every time. The feed has no submission status, so every reminder says that FRIDAY can't see whether the work was handed in.
+- **Due-soon reminder.** One per Canvas deadline, 4 hours before it. Canvas sends some deadlines as a date with no time. Those count as 11:59 PM Pacific on that date, for the reminder time, for urgency and for whether the deadline has passed. If Canvas later sends 11:59 PM itself, it is still the same deadline. If the reminder time falls in quiet hours, it moves to just before they start. The moved time is then the reminder time everywhere, including the urgency check. Many deadlines are at 11:59 PM, so a plain "24 hours before" would land in quiet hours nearly every time. The feed has no submission status, so every reminder says that FRIDAY can't see whether the work was handed in.
 - **Morning briefing.** Canvas work due today and tomorrow. On a van day it also says when to leave, using the commute reader. FRIDAY doesn't know the user's work schedule, so other days have no departure time. It comes at a set time on ordinary days, and 60 minutes before the leave-by time on van days. If the leave-by time can't be worked out, the briefing still comes before the van leaves and says what is missing.
 
 Not in Tier 6:
