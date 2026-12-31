@@ -73,7 +73,7 @@ Urgent means only that the notice may be announced without waiting for the user.
 - An interrupted notice counts as announced. It stays listed until it is dismissed or expires.
 - If a deadline passes before its reminder could be announced, the reminder becomes a notice that the deadline has passed. It is delivered like "Everything else" in Decision 4.
 - A notice that has not been announced never expires and is never cleaned up. The one exception is a briefing that is no longer useful, which stays listed as missed.
-- The same deadline is not announced twice by the same job. A deadline that moves counts as a new one. This relies on an ID from the source, not on the title.
+- A deadline gets one due-soon reminder. A deadline that moves counts as a new one. This relies on an ID from the source, not on the title. Each day's briefing is announced once, and the same deadline can appear in more than one day's briefing.
 - The user can list, dismiss and restore notices by asking, and from the command line. Dismissing hides a notice and deletes nothing, so it needs no confirmation under Tier 7. Dismissing a reminder silences that deadline.
 
 **6. A notice never opens the microphone.**
