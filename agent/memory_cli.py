@@ -67,6 +67,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
+from agent.job_store import default_job_db_path
 from agent.memory import (
     SCHEMA_VERSION,
     Memory,
@@ -138,6 +139,7 @@ def _protected_paths() -> set[Path]:
     return {
         default_memory_db_path().resolve(),
         default_session_path().resolve(),
+        default_job_db_path().resolve(),
     }
 
 
