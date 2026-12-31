@@ -13,9 +13,9 @@ Every call to :meth:`ToolRegistry.dispatch` returns a
 the LLM seam always has a ``tool_result`` block to send back and role
 alternation holds across tool rounds. The mapping, in exception order:
 
-* ``TimeoutError`` with ``cm.expired()`` → ``"Timed out after Ns"``,
-  ``is_error=True``.
-* ``TimeoutError`` from the tool's own code (``cm`` not expired) → the
+* :class:`agent.tools.ToolTimeLimitError`, from :func:`within_time_limit` →
+  ``"Timed out after Ns"``, ``is_error=True``.
+* ``TimeoutError`` from the tool's own code → the
   "crash" row — ``"Tool crashed: TimeoutError"``, stack logged.
 * :class:`agent.tools.ToolInputError` → ``"Bad input: <field> <reason>"``.
 * :class:`agent.tools.ToolRateLimitError` → ``"<service> rate-limited"``.
@@ -62,10 +62,10 @@ import asyncio
 import copy
 import logging
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, TypeVar
 
 # Private import by design (option (a) from the approved plan).
 # Consolidation of the token counter into a shared module is tracked
@@ -76,6 +76,8 @@ from agent.tools._errors import (
     ToolError,
     ToolInputError,
     ToolRateLimitError,
+    ToolRefusedError,
+    ToolTimeLimitError,
     ToolTransportError,
     ToolUpstreamError,
 )
@@ -88,6 +90,8 @@ __all__ = [
 ]
 
 _log = logging.getLogger("agent.tools")
+
+_T = TypeVar("_T")
 
 #: Per-tool result cap in tokens. ADR-0008 Decision 4. TODO(#120-tuning).
 _TOOL_RESULT_CAP_TOKENS: Final[int] = 2000
@@ -172,6 +176,13 @@ class Tool(Protocol):
     than demanding every tool define a no-op — keeps the Protocol
     minimal.
 
+    A tool that scheduled jobs may use also defines::
+
+        async def read(self, inp: Mapping[str, Any]) -> <typed records>: ...
+
+    Its HTTP client must have :func:`agent.tools._jobs.count_request` as a
+    request hook, or a job's requests go uncounted.
+
     ``run`` must propagate :class:`asyncio.CancelledError`
     unconditionally; any cleanup belongs in ``aclose``.
     """
@@ -233,6 +244,26 @@ def _cap_result(result: ToolResult) -> ToolResult:
     if capped is result.content:
         return result
     return ToolResult(content=capped, is_error=result.is_error)
+
+
+async def within_time_limit(spec: ToolSpec, call: Awaitable[_T]) -> _T:
+    """Await ``call`` for at most ``spec.timeout_s``, for dispatch and jobs.
+
+    Raises :class:`ToolTimeLimitError` when the limit is hit. A
+    ``TimeoutError`` of the tool's own passes through unchanged.
+    """
+    # asyncio.timeout over asyncio.wait_for: 3.11's wait_for has a
+    # known race where a cancel is swallowed when the inner task
+    # completes at the same moment, and ADR-0008 Decision 7 /
+    # #113's cancel path needs clean propagation. cm.expired()
+    # tells us whether we own the TimeoutError or the tool does.
+    try:
+        async with asyncio.timeout(spec.timeout_s) as cm:
+            return await call
+    except TimeoutError:
+        if cm.expired():
+            raise ToolTimeLimitError(spec.timeout_s) from None
+        raise
 
 
 class ToolRegistry:
@@ -314,6 +345,26 @@ class ToolRegistry:
     def __contains__(self, name: object) -> bool:
         return isinstance(name, str) and name in self._by_name
 
+    def admit(self, name: str, *, for_job: bool = False) -> Tool:
+        """Return the tool, or raise :class:`ToolRefusedError`.
+
+        The one place that decides what may run, for :meth:`dispatch` and
+        for jobs (ADR-0011 Decision 8). A tool whose source isn't set up was
+        never registered. With nobody there to ask, a job also can't use a
+        tool that writes, needs confirmation or has no typed ``read``.
+        """
+        tool = self._by_name.get(name)
+        if tool is None:
+            raise ToolRefusedError(name, "unavailable")
+        if for_job:
+            if not tool.spec.read_only:
+                raise ToolRefusedError(name, "not_read_only")
+            if tool.spec.requires_confirmation:
+                raise ToolRefusedError(name, "needs_confirmation")
+            if not callable(getattr(tool, "read", None)):
+                raise ToolRefusedError(name, "no_typed_read")
+        return tool
+
     async def dispatch(
         self,
         name: str,
@@ -329,22 +380,17 @@ class ToolRegistry:
         :class:`asyncio.CancelledError` is not caught here and will
         propagate out of this coroutine.
         """
-        tool = self._by_name.get(name)
-        if tool is None:
+        try:
+            tool = self.admit(name)
+        except ToolRefusedError:
             return _cap_result(ToolResult(is_error=True, content=f"Unknown tool: {name}"))
 
-        # asyncio.timeout over asyncio.wait_for: 3.11's wait_for has a
-        # known race where a cancel is swallowed when the inner task
-        # completes at the same moment, and ADR-0008 Decision 7 /
-        # #113's cancel path needs clean propagation. cm.expired()
-        # tells us whether we own the TimeoutError or the tool does.
         try:
-            async with asyncio.timeout(tool.spec.timeout_s) as cm:
-                result = await tool.run(inp)
+            result = await within_time_limit(tool.spec, tool.run(inp))
+        except ToolTimeLimitError as exc:
+            content = f"Timed out after {exc.seconds:g}s"
+            return _cap_result(ToolResult(is_error=True, content=content))
         except TimeoutError:
-            if cm.expired():
-                content = f"Timed out after {tool.spec.timeout_s:g}s"
-                return _cap_result(ToolResult(is_error=True, content=content))
             # Tool raised TimeoutError on its own (not a deadline hit).
             # Treat as a crash so the model sees a clear signal rather
             # than a confusing "timed out" when nothing actually timed

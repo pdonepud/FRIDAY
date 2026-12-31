@@ -26,7 +26,9 @@ __all__ = [
     "ToolError",
     "ToolInputError",
     "ToolRateLimitError",
+    "ToolRefusedError",
     "ToolRoundInvariantError",
+    "ToolTimeLimitError",
     "ToolTransportError",
     "ToolUpstreamError",
 ]
@@ -88,6 +90,34 @@ class ToolRateLimitError(ToolError):
     def __init__(self, service: str) -> None:
         super().__init__(f"{service} rate-limited")
         self.service = service
+
+
+class ToolTimeLimitError(ToolError):
+    """The call ran past its ``ToolSpec.timeout_s``.
+
+    Raised by the registry, not by tools. Mapped by dispatch to
+    ``"Timed out after <N>s"``.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"timed out after {seconds:g}s")
+        self.seconds = seconds
+
+
+class ToolRefusedError(Exception):
+    """The registry won't run this tool, or a job went over its limits.
+
+    ``code`` is a fixed identifier: ``unavailable``, ``not_read_only``,
+    ``needs_confirmation``, ``no_typed_read`` or ``too_many_requests``.
+
+    Deliberately NOT a :class:`ToolError`, so that a reader which handles
+    those doesn't treat a refusal as a failed source.
+    """
+
+    def __init__(self, tool: str, code: str) -> None:
+        super().__init__(f"{tool}: {code}")
+        self.tool = tool
+        self.code = code
 
 
 class ToolRoundInvariantError(Exception):
