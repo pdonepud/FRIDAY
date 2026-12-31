@@ -237,6 +237,10 @@ DAMAGE = {
     "garbage": (lambda path: path.write_bytes(b"not a database" * 500), "damaged"),
     "truncated": (_truncate, "damaged"),
     "bad page": (_zero_a_page, "damaged"),
+    "no jobs table": (_run_sql("DROP TABLE jobs"), "damaged"),
+    "no notices table": (_run_sql("DROP TABLE notices"), "damaged"),
+    "no unique rule": (_run_sql("DROP INDEX notices_once"), "damaged"),
+    "missing column": (_run_sql("ALTER TABLE runs DROP COLUMN item_count"), "damaged"),
     "newer": (_run_sql("UPDATE schema_version SET version = 99"), "newer version"),
     "no version": (_run_sql("DROP TABLE schema_version"), "isn't a FRIDAY"),
     "two versions": (_run_sql("INSERT INTO schema_version VALUES (1)"), "isn't a FRIDAY"),
@@ -474,12 +478,16 @@ async def test_jobs(store):
         await store.claim_run("nothing", T0, T0)
 
 
-async def test_a_job_that_becomes_day_only_loses_its_last_time(store):
+async def test_a_job_can_not_change_whether_it_is_day_only(store):
+    """Its unfinished runs would then break the rules they were stored under."""
     run = await store.claim_run("due_soon", T0, T0)
-    await store.finish_run(run, "ok", T0)
-    await store.register_job("due_soon", day_only=True)
-    job = await store.get_job("due_soon")
-    assert (job.day_only, job.last_run, job.last_outcome) == (True, None, "ok")
+    with pytest.raises(ValueError, match="day-only"):
+        await store.register_job("due_soon", day_only=True)
+    with pytest.raises(ValueError, match="day-only"):
+        await store.register_job("briefing")
+    assert await store.finish_run(run, "ok", T0)
+    assert not (await store.get_job("due_soon")).day_only
+    assert (await store.get_job("briefing")).day_only
 
 
 # -- Notices ---------------------------------------------------------------
@@ -579,6 +587,13 @@ async def test_codes_can_not_carry_text_or_urls(store, value):
 def test_a_source_id_is_not_a_url(source_id):
     with pytest.raises(ValueError, match="source_id"):
         reminder(source_id)
+
+
+def test_a_source_id_that_can_not_be_stored_is_refused():
+    """Early, or it would undo the whole run. Replacing it could merge two."""
+    with pytest.raises(ValueError, match="can't be stored"):
+        reminder("event-assignment-\ud800")
+    assert reminder("event-assignment-é").source_id == "event-assignment-é"
 
 
 async def test_times_need_a_zone(store):

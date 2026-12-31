@@ -36,7 +36,7 @@ import re
 import secrets
 import sqlite3
 from collections.abc import AsyncIterator, Collection, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -211,6 +211,10 @@ class NewNotice:
         # match another deadline.
         if not source_id or len(source_id) > _MAX_TEXT or "://" in source_id:
             raise ValueError("source_id must be a short ID, not a URL")
+        try:
+            source_id.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("source_id has a character that can't be stored") from None
         date_only = not isinstance(due, datetime)
         if date_only:
             due = datetime.combine(due, time(23, 59), tzinfo=_PACIFIC)
@@ -327,17 +331,18 @@ class JobStore:
     # -- Jobs and runs -----------------------------------------------------
 
     async def register_job(self, job_id: str, *, day_only: bool = False) -> None:
-        """Add a job, or leave its state alone if it is already there."""
+        """Add a job, or leave its state alone if it is already there.
+
+        ``day_only`` is fixed for good: rows already stored follow it.
+        """
         _identifier(job_id)
         async with _transaction(self._path) as db:
-            # If a job becomes day-only, a last run with a time has to go.
             await db.execute(
-                "INSERT INTO jobs (job_id, day_only) VALUES (?, ?) "
-                "ON CONFLICT (job_id) DO UPDATE "
-                "SET day_only = excluded.day_only, last_run = NULL "
-                "WHERE day_only != excluded.day_only",
+                "INSERT INTO jobs (job_id, day_only) VALUES (?, ?) ON CONFLICT DO NOTHING",
                 (job_id, int(day_only)),
             )
+            if await _is_day_only(db, job_id) != day_only:
+                raise ValueError("a job can't change whether it is day-only")
 
     async def get_job(self, job_id: str) -> Job | None:
         async with _transaction(self._path) as db:
@@ -680,15 +685,31 @@ async def _bootstrap(path: Path) -> None:
         version = await _read_version(db)
         if version > SCHEMA_VERSION:
             raise JobStoreUnavailableError("it was made by a newer version of FRIDAY")
-        if version == SCHEMA_VERSION:
-            return
         for number, statements in _MIGRATIONS:
             if number > version:
                 for statement in statements:
                     await db.execute(statement)
+        # The right version number doesn't prove the tables are there.
+        cursor = await db.execute(_SCHEMA_SQL)
+        if not _expected_schema() <= {tuple(row) for row in await cursor.fetchall()}:
+            raise JobStoreUnavailableError("it is damaged")
+        if version == SCHEMA_VERSION:
+            return
         await db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
         await db.execute("DELETE FROM schema_version")
         await db.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+
+
+_SCHEMA_SQL: Final[str] = "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"
+
+
+def _expected_schema() -> set[tuple[str, str, str]]:
+    """What the migrations create, rules and indexes included."""
+    with closing(sqlite3.connect(":memory:")) as db:
+        for _, statements in _MIGRATIONS:
+            for statement in statements:
+                db.execute(statement)
+        return set(db.execute(_SCHEMA_SQL))
 
 
 async def _read_version(db: aiosqlite.Connection) -> int:
