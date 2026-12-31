@@ -301,8 +301,10 @@ class Heartbeat:
         #: Abandoned tasks by job. The job waits until its task has ended.
         self._stuck: dict[str, asyncio.Task[JobResult]] = {}
         #: Retries of day-only jobs, whose times may not be stored: the
-        #: scheduled time and the monotonic time to wait for.
-        self._retries: dict[str, tuple[datetime, float]] = {}
+        #: scheduled time, then when to retry in both kinds of time. The
+        #: first to come counts. Monotonic time may stand still while the
+        #: machine sleeps, and the clock may be moved back.
+        self._retries: dict[str, tuple[datetime, datetime, float]] = {}
         self._expected_at: float | None = None
 
     async def run(self) -> str:
@@ -448,6 +450,7 @@ class Heartbeat:
         if retry and job.day_only:
             self._retries[job.job_id] = (
                 run.scheduled,
+                now + delay,
                 self._clock.monotonic() + delay.total_seconds(),
             )
         stored = await self._store.finish_run(
@@ -526,8 +529,8 @@ class Heartbeat:
                 await self._give_up(job, latest, now, next_run=following)
             return None
 
-        retry_of, retry_at = self._retries.get(job.job_id, (None, 0.0))
-        if retry_of == latest and self._clock.monotonic() < retry_at:
+        retry_of, at, monotonic_at = self._retries.get(job.job_id, (None, now, 0.0))
+        if retry_of == latest and now < at and self._clock.monotonic() < monotonic_at:
             return None
         if pending != latest:
             await self._store.set_next_run(job.job_id, latest)

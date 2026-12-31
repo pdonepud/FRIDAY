@@ -505,6 +505,29 @@ async def test_a_day_only_job_waits_too_and_stores_no_time(rig, clock):
     assert rig.query("SELECT retry_at FROM runs") == [(None,)]
 
 
+async def test_a_day_only_retry_comes_after_a_sleep_that_monotonic_time_ignores(rig, clock):
+    """As on Linux, where it stops while the machine is suspended."""
+    job = rig.job(SourceError("Down"), JobResult(), schedule=MORNING, day_only=True)
+    await rig.start()
+    await rig.step()
+    clock.time = pacific(2030, 1, 8, 11, 59)
+    await rig.step()
+    assert job.runs == [T0, clock.time]
+    assert rig.statuses() == ["ok"]
+
+
+async def test_a_day_only_retry_is_not_late_when_the_clock_moves_back(rig, clock):
+    job = rig.job(SourceError("Down"), JobResult(), schedule=MORNING, day_only=True)
+    await rig.start()
+    await rig.step()
+    clock.time -= HOUR
+    await rig.pass_time(MINUTE)
+    assert len(job.runs) == 1
+    await rig.pass_time(MINUTE)
+    assert len(job.runs) == 2
+    assert rig.statuses() == ["ok"]
+
+
 async def test_a_restart_keeps_the_retry_time_and_the_failure_count(rig, clock):
     job = rig.job(SourceError("Down"), schedule=MORNING)
     await rig.start()
