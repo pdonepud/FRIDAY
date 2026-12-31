@@ -442,6 +442,66 @@ def test_a_hold_ending_during_the_teardown_leaves_it_protected(monkeypatch, defa
     assert signal.getsignal(signal.SIGINT) is default_sigint
 
 
+@pytest.mark.parametrize("during", ["reply", "tool"])
+def test_ctrl_c_in_text_mode_saves_only_completed_turns(
+    monkeypatch, capsys, default_sigint, mock_claude_client, during
+):
+    """#177: the unanswered question must not be there at the next start."""
+    from anthropic.types import ToolUseBlock
+
+    import agent.__main__ as agent_main
+    from agent import claude
+    from agent.session import default_session_path
+    from tests.test_claude import _registry_with, _script_rounds
+
+    pressed_during: list[str] = []
+
+    async def _press_and_wait(where):
+        pressed_during.append(where)
+        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+        await asyncio.Event().wait()
+
+    async def _run_tool(_inp):
+        await _press_and_wait("tool")
+
+    async def _unfinished_reply():
+        yield "Let me "
+        await _press_and_wait("reply")
+
+    async def _noop(*_args):
+        return None
+
+    call = ToolUseBlock(id="toolu_1", name="lookup", input={}, type="tool_use")
+    _first, second = _script_rounds(
+        mock_claude_client,
+        [(["Answer 1."], "end_turn", []), (["Let me check."], "tool_use", [call])],
+    )
+    if during == "reply":
+        second.__aenter__.return_value.text_stream = _unfinished_reply()
+
+    questions = iter(["question 1", "question 2"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(questions))
+    monkeypatch.setattr("sys.argv", ["agent", "--text"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    monkeypatch.setattr("agent.loop.warm_encoder", _noop)
+    monkeypatch.setattr("agent.context._encoder_available", False)
+    monkeypatch.setattr("agent.memory.classify_turn_for_memory", _noop)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    registry = _registry_with("lookup", _run_tool)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+
+    assert agent_main.main() == 0
+    assert pressed_during == [during]
+    assert capsys.readouterr().out.count("[goodbye]") == 1
+
+    session = json.loads(default_session_path().read_text(encoding="utf-8"))
+    assert [(t["role"], t["content"]) for t in session["turns"]] == [
+        ("user", "question 1"),
+        ("assistant", "Answer 1."),
+    ]
+
+
 def test_main_puts_the_handler_back_when_closing_fails(monkeypatch, default_sigint):
     import agent.__main__ as agent_main
 

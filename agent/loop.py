@@ -832,6 +832,9 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # the current token stream); the "interrupt what
                 # Friday is saying" UX lives in voice mode's Phase 5
                 # handler.
+                # #177: run() saves the buffer next, so drop the
+                # question that never got its answer.
+                buffer.pop_last()
                 print(_GOODBYE)
                 return 0
             except AuthenticationError:
