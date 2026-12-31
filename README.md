@@ -21,7 +21,7 @@ voice, which is named Lily.
 |---|---|
 | "What's due this week?" | Your Canvas calendar feed |
 | "What's happening with NVDA today?" | Yahoo Finance prices and headlines, read-only |
-| "When should I leave for campus?" | Mapbox travel times and your campus van timetable |
+| "When should I leave for campus?" | Geoapify travel times and your campus van timetable |
 
 - **Works without a microphone.** Text mode runs the same assistant in the terminal.
 
@@ -113,10 +113,9 @@ file at the repository root. `.env.example` is the template.
 | `ELEVENLABS_API_KEY` | TTS (ElevenLabs streaming via `agent/tts.py`, required for voice mode) | <https://elevenlabs.io/app/settings/api-keys> |
 | `CANVAS_CALENDAR_FEED_URL` | Canvas deadlines via `agent/tools/canvas.py` (Tier 5, optional) | Canvas → Calendar → "Calendar Feed" |
 | `FRIDAY_STOCKS_ENABLED` | Stock prices and headlines via `agent/tools/stocks.py` (Tier 5, optional) | None: set it to `1` |
-| `MAPBOX_TOKEN` | Travel times via `agent/tools/commute.py` (Tier 5, optional) | <https://console.mapbox.com/account/access-tokens/> |
+| `GEOAPIFY_API_KEY` | Travel times and place search via `agent/tools/commute.py` (Tier 5, optional) | <https://myprojects.geoapify.com/> |
 | `FRIDAY_HOME_LOCATION`, `FRIDAY_WORK_LOCATION`, `FRIDAY_CAMPUS_LOCATION` | Commute places as `lat,lon`. Home and one other are needed | Google Maps: right-click the spot, copy the coordinates |
 | `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00>09:00 2027-01-04..2027-03-12` (leaves > reaches Santa Cruz; `>09:00` is optional) |
-| `GEOAPIFY_API_KEY` | Commute to a named place or street address in the US, via `agent/tools/_places.py` (Tier 5, optional) | <https://myprojects.geoapify.com/> |
 | `FRIDAY_COMMUTE_MODE`, `FRIDAY_EBIKE_SPEED_FACTOR` | `cycling` or `driving`; 0.5 to 2 (optional, default `cycling` and 1) | None |
 
 Setup:
@@ -140,24 +139,30 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   or see any account, and it doesn't give advice. Its library loads in the
   background, so it may not be ready for the first few seconds.
 - **Commute** answers "when should I leave for campus?" for home, work
-  and campus. Cycling is an e-bike estimate without traffic; driving
-  uses Mapbox's traffic estimate, which may not be live. Campus means
-  UCSC Santa Cruz: it plans the ride to the van stop for a van that gets
-  you there in time, or for the next van. Van times come from your
-  settings, not live information. Each question sends the start and end
-  coordinates to Mapbox. They are kept out of logs and answers.
-- **Commute to other places** needs `GEOAPIFY_API_KEY`. Name a place or give
-  a street address in the US, not only a city: "when should I leave for
-  Levi's Stadium by 5?" or "the Trader Joe's near work". FRIDAY repeats the
-  name and address it matched. If several places fit, or it isn't sure, it
-  asks which one before giving a time. An address it can't confirm is
-  refused, with no choices offered. Each lookup sends the place text and the
-  coordinates of home, work or campus to Geoapify, and the place it finds to
-  Mapbox. The choices it offers can be used for ten minutes, or until the next
-  search, and that list is not saved. The conversation is, including any
-  place names and addresses that you or FRIDAY say in it.
+  and campus. Cycling is an e-bike estimate without traffic. Tune
+  `FRIDAY_EBIKE_SPEED_FACTOR` against a few real rides. Driving assumes clear
+  roads and **doesn't include current traffic**, and every driving answer
+  should say so. To allow for traffic it leaves a buffer of 10 minutes or
+  half the drive, whichever is longer. That buffer is untested, so tune it
+  against real drives (`_BUFFER_MIN` and `_DRIVING_BUFFER_SHARE` in
+  `agent/tools/commute.py`). Campus means UCSC Santa Cruz: it plans the ride
+  to the van stop for a van that gets you there in time, or for the next
+  van. Van times come from your settings, not live information. Each question
+  sends the start and end coordinates to Geoapify. They are kept out of logs
+  and answers.
+- **Commute to other places** works too. Name a place or give a street
+  address in the US, not only a city: "when should I leave for Levi's
+  Stadium by 5?" or "the Trader Joe's near work". FRIDAY repeats the name
+  and address it matched. If several places fit, or it isn't sure, it asks
+  which one before giving a time. An address it can't confirm is refused,
+  with no choices offered. Each lookup sends the place text and the
+  coordinates of home, work or campus to Geoapify. The choices it offers can
+  be used for ten minutes, or until the next search, and that list is not
+  saved. The conversation is, including any place names and addresses that
+  you or FRIDAY say in it.
 
-Place search is [Powered by Geoapify](https://www.geoapify.com/), with data
+Travel times and place search are
+[Powered by Geoapify](https://www.geoapify.com/), with data
 [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
 `.env` is gitignored via `.gitignore` — never commit it, never paste

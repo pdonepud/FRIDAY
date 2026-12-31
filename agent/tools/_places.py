@@ -1,8 +1,7 @@
 """Find the place a commute question names, with Geoapify (#151).
 
-One lookup is one forward-geocoding request. Mapbox still works out the
-travel time: its terms allow business results only together with a Mapbox
-map, and FRIDAY has none.
+One lookup is one forward-geocoding request. The commute tool then asks
+Geoapify for the route.
 
 ## When a result is trusted
 
@@ -56,7 +55,7 @@ ATTRIBUTION: Final[str] = "Powered by Geoapify. © OpenStreetMap contributors"
 
 _SERVICE: Final[str] = "Geoapify"
 _SEARCH_URL: Final[str] = "https://api.geoapify.com/v1/geocode/search"
-#: Leaves most of the call's deadline to the travel-time requests.
+#: Leaves most of the call's deadline to the routing request.
 _SEARCH_TIMEOUT_S: Final[float] = 4.0
 _MAX_QUERY_CHARS: Final[int] = 100
 _MAX_LABEL_CHARS: Final[int] = 160

@@ -18,10 +18,8 @@ import pytest
 
 from agent.tools import ToolRegistry, _places, commute
 from agent.tools.commute import CommuteDeparture, commute_tools
-from tests.test_commute import _PRIVATE, _SUNDAY, ENV, TOKEN, reply
+from tests.test_commute import _PRIVATE, _SUNDAY, ENV, KEY, reply
 
-KEY = "0123456789abcdefFAKEKEY012345678"
-ENV_ON = {**ENV, "GEOAPIFY_API_KEY": KEY}
 HOME = (10.111111, -20.111111)
 WORK = (10.222222, -20.222222)
 _ASK = "STATUS: WHICH PLACE?"
@@ -73,20 +71,20 @@ def area(name: str, kind: str, confidence: float = 1) -> dict:
 
 
 class Services(httpx.MockTransport):
-    """Geoapify answers with ``results`` (or a response), Mapbox with a route."""
+    """Searches get ``results`` (or ``answer``), routes get a route."""
 
-    def __init__(self, *results, answer=None, route=None) -> None:
+    def __init__(self, *results, answer=None) -> None:
         self.searches: list[httpx.Request] = []
         self.routes: list[httpx.Request] = []
         self.results = results
-        self._answer, self._route = answer, route
+        self._answer = answer
         super().__init__(self._handle)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.mapbox.com":
-            self.routes.append(request)
-            return self._route or reply()
         assert request.url.host == "api.geoapify.com"
+        if request.url.path == "/v1/routing":
+            self.routes.append(request)
+            return reply()(request)
         self.searches.append(request)
         if isinstance(self._answer, Exception):
             raise self._answer
@@ -98,7 +96,7 @@ class Session:
 
     def __init__(self, transport, **env) -> None:
         self.now = _SUNDAY
-        env = {**ENV_ON, **env}
+        env = {**ENV, **env}
         [tool] = commute_tools(env)
         self.tool = CommuteDeparture(tool._settings, transport=transport, now=lambda: self.now)
         self.registry = ToolRegistry([self.tool], env)
@@ -186,11 +184,11 @@ async def test_exact_address_renders_in_full():
             "Trip: home to that place, 20 min, 5.0 mi, cycling. E-bike estimate, no traffic.",
             "Margin: 5 min cycling buffer.",
             "Assumption: e-bike speed factor 1.",
-            "Source: Mapbox. Retrieved Sun Jan 3, 12:00 PM PST. It goes out of date quickly.",
-            "Place data: Powered by Geoapify. © OpenStreetMap contributors.",
+            "Source: Powered by Geoapify. © OpenStreetMap contributors. "
+            "Retrieved Sun Jan 3, 12:00 PM PST. It goes out of date quickly.",
         ]
     )
-    assert services.routes[0].url.path.endswith("/-20.111111,10.111111;-20.111111,10.121111")
+    assert services.routes[0].url.params["waypoints"] == "10.111111,-20.111111|10.121111,-20.111111"
 
 
 @pytest.mark.parametrize(
@@ -235,7 +233,7 @@ async def test_named_city_beats_a_nearer_twin(end):
     result = await ask(services, f"500 Oak St, {end}")
     assert "STATUS: ON TIME." in result.content
     assert '"500 Oak Street, Shelbyville, CA 95000"' in result.content
-    assert services.routes[0].url.path.endswith("/-20.111111,10.111111;-20.111111,11.111111")
+    assert services.routes[0].url.params["waypoints"] == "10.111111,-20.111111|11.111111,-20.111111"
 
 
 @pytest.mark.parametrize("end", ["Shelbyville", "Springfield, CA 95001", "Springfield, NV"])
@@ -321,7 +319,7 @@ async def test_in_as_a_state_is_indiana(start, end):
     services = Services(ohio, indiana)
     result = await ask(services, f"{start}, {end}")
     assert "STATUS: ON TIME." in result.content
-    assert services.routes[0].url.path.endswith("/-20.111111,10.111111;-20.111111,11.111111")
+    assert services.routes[0].url.params["waypoints"] == "10.111111,-20.111111|11.111111,-20.111111"
 
     result = await ask(Services(ohio), f"{start}, {end}")
     assert result.content.startswith(_ASK)
@@ -934,7 +932,7 @@ async def test_search_and_routes_share_one_deadline(monkeypatch):
             return await Services(spot("Target")).handle_async_request(request)
 
     result = await asyncio.wait_for(ask(Slow(), "Target"), 3)
-    assert result.content == "Mapbox took too long to answer."
+    assert result.content == "Geoapify took too long to answer."
 
 
 def test_search_leaves_time_for_the_routes():
@@ -1009,35 +1007,7 @@ def test_reprs_are_safe():
 # --- the setting ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["", "  ", "SECRET key", "short", "SECRET" * 20])
-async def test_without_a_good_key_only_the_lookup_is_off(capsys, value):
-    services = Services(spot("Target"))
-    session = Session(services, GEOAPIFY_API_KEY=value)
-    out = capsys.readouterr().out
-    if value.strip():
-        assert out == (
-            "[tools] commute_departure can't look up places — "
-            "GEOAPIFY_API_KEY isn't a Geoapify API key\n"
-        )
-    else:
-        assert out == ""
-
-    result = await session.ask("Target")
-    assert result.is_error
-    assert result.content == (
-        "Looking up other places isn't set up, only home, work and campus. "
-        "The user can add GEOAPIFY_API_KEY to .env, then restart."
-    )
-    assert services.searches == services.routes == []
-    assert "STATUS: ON TIME." in (await session.ask("work")).content
-
-    spec = session.tool.spec
-    assert spec.input_schema["properties"]["destination"]["enum"] == ["home", "work", "campus"]
-    assert "near" not in spec.input_schema["properties"]
-    assert "Only these three places are set up." in spec.description
-
-
-def test_with_a_key_the_schema_and_description_offer_any_place():
+def test_the_schema_and_description_offer_any_place():
     [spec] = Session(Services()).registry.spec_for_claude()
     properties = spec["input_schema"]["properties"]
     assert "enum" not in properties["destination"]
@@ -1046,25 +1016,17 @@ def test_with_a_key_the_schema_and_description_offer_any_place():
     assert "destination is 'Trader Joe's' and near is work" in spec["description"]
     assert "ask the user and wait for their answer" in spec["description"]
     assert "Only these three places" not in spec["description"]
-    assert "enum" in CommuteDeparture.spec.input_schema["properties"]["destination"]
 
 
 def test_startup_line_credits_both_sources(capsys):
-    commute_tools({**ENV_ON, "GEOAPIFY_API_KEY": f" {KEY} "})
+    commute_tools(ENV)
     assert capsys.readouterr().out == (
         "[places] Powered by Geoapify (https://www.geoapify.com/) · © OpenStreetMap "
         "contributors (https://www.openstreetmap.org/copyright)\n"
     )
 
 
-@pytest.mark.parametrize("name", ["MAPBOX_TOKEN", "FRIDAY_HOME_LOCATION"])
+@pytest.mark.parametrize("name", ["GEOAPIFY_API_KEY", "FRIDAY_HOME_LOCATION"])
 def test_no_credit_when_the_tool_is_off(capsys, name):
-    commute_tools({**ENV_ON, name: ""})
+    commute_tools({**ENV, name: ""})
     assert "[places]" not in capsys.readouterr().out
-
-
-async def test_each_service_gets_only_its_own_key():
-    services = Services(spot("Target"))
-    await ask(services, "Target")
-    assert TOKEN not in str(services.searches[0].url)
-    assert KEY not in str(services.routes[0].url)

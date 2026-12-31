@@ -50,14 +50,14 @@ async def _use_canvas():
 
 def _commute_registry():
     env = {
-        "MAPBOX_TOKEN": "pk.FAKE",
+        "GEOAPIFY_API_KEY": "0123456789abcdefFAKE",
         "FRIDAY_HOME_LOCATION": "10.1,-20.1",
         "FRIDAY_WORK_LOCATION": "10.2,-20.2",
     }
     return ToolRegistry(agent.tools.commute.commute_tools(env), env)
 
 
-async def _use_mapbox():
+async def _use_geoapify():
     [tool] = _commute_registry()._by_name.values()
     await tool.run({"destination": "work"})
 
@@ -79,7 +79,7 @@ async def _use_yahoo():
         (_use_elevenlabs, "ElevenLabs"),
         (_use_canvas, "Canvas"),
         (_use_yahoo, "Yahoo"),
-        (_use_mapbox, "Mapbox"),
+        (_use_geoapify, "Geoapify"),
     ],
 )
 async def test_unmocked_provider_raises_and_is_recorded(
@@ -108,10 +108,10 @@ async def test_canvas_attempt_swallowed_by_dispatch_is_still_recorded(network_at
     network_attempts.clear()
 
 
-async def test_mapbox_attempt_swallowed_by_dispatch_is_still_recorded(network_attempts):
+async def test_geoapify_attempt_swallowed_by_dispatch_is_still_recorded(network_attempts):
     result = await _commute_registry().dispatch("commute_departure", {"destination": "work"})
     assert result.is_error
-    assert network_attempts == ["Mapbox"]
+    assert network_attempts == ["Geoapify"]
     network_attempts.clear()
 
 
@@ -119,7 +119,7 @@ def test_env_file_cannot_supply_real_commute_settings(tmp_path):
     from dotenv import load_dotenv
 
     commute = agent.tools.commute
-    names = [commute.TOKEN_ENV, *commute._PLACE_ENV.values()]
+    names = [commute.KEY_ENV, *commute._PLACE_ENV.values()]
     names += [commute.VAN_ENV, commute.MODE_ENV, commute.FACTOR_ENV]
     (tmp_path / ".env").write_text("".join(f"{name}=real\n" for name in names))
     load_dotenv(tmp_path / ".env")

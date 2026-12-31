@@ -337,6 +337,21 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - **Deadline.** The lookup gets at most 4 s of the 9 s that it shares with the routes.
 - **Attribution.** Geoapify and OpenStreetMap both require credit, and speech can't carry a link. A startup line and the README have the links, and each result names both.
 
+**2026-12-30 — Geoapify replaces Mapbox for routing (#161):** all commute travel times now come from Geoapify's Routing API. This updates Decisions 7, 10 and 12, Implementation Note 8, the tuning constants and the Consequences, wherever they name Mapbox.
+
+- **Why.** This is a reading of the terms, not legal advice. Mapbox's Product Terms §2.10.1 say a customer "shall not export, download, cache or store results from any request to a Navigation API", and replies kept in `session.json` can contain a travel time. §1.4 requires its logo where users can easily see it, which a spoken answer can't do. Whether §1.5 allows a language model to explain the results is unclear. Geoapify's Routing API page says "you can store and redistribute your results"; its formal terms don't mention storage. The clauses and the rejected options are on [#161](https://github.com/pdonepud/FRIDAY/issues/161).
+- **Profiles.** Cycling uses `bicycle`. Driving uses `drive` with `traffic=free_flow`, which assumes clear roads. The other traffic model, `approximated`, gave 2.3 to 3.5 times the clear-road time on seven public routes, whatever the time of day, so it isn't used.
+- **No current traffic.** Every driving result says that it doesn't include current traffic, and gives arrival times "if the roads are clear". This replaces "No live-traffic claim" in the 2026-12-28 entry.
+- **Driving buffer.** It is 10 minutes or half the drive, whichever is longer. It is untested and should be tuned against real drives. The cycling buffer and the boarding time don't change.
+- **One request.** Geoapify takes no departure time, so the second driving request is gone, along with the status for traffic getting worse later. This replaces "Driving" in the 2026-12-28 entry.
+- **E-bike.** `FRIDAY_EBIKE_SPEED_FACTOR` works as before, now on Geoapify's time. It should be retuned against real rides.
+- **Settings.** `GEOAPIFY_API_KEY` is required and `MAPBOX_TOKEN` is gone. A missing or malformed key turns off the whole tool with a `[tools]` line, so place lookup is on whenever the tool is. This replaces "Setting" in the #151 entry.
+- **Wrong locations.** Geoapify doesn't report how far it moved a place to reach a road, so that is measured to the ends of the route's shape. The 500 m limit doesn't change.
+- **Ferries.** A route that uses a ferry says that its timetable wasn't checked.
+- **Errors.** "No road nearby" and "no route" are both status 400, and only an undocumented message tells them apart. If its wording changes, the result is the general upstream error. The message itself is never shown or logged.
+- **Attribution.** The `[places]` startup line prints whenever the tool is on, and every trip result credits Geoapify and OpenStreetMap.
+- **Unchanged.** The van rules (#153), place matching (#151), the deadlines, and redacting everything after the host. The key and coordinates are now in the query, not the path.
+
 ## Open Questions (Not Blocking)
 
 - **Cross-turn tool opacity.** Decision 8 says the model never sees prior-turn tool scaffolding. If this bites during real use (model repeatedly re-fetches the same information, or asks the user something it just looked up), promote to a design where sanitized scaffolding is stored in the buffer. File a focused follow-up ADR at that point rather than lifting it inline.
@@ -362,5 +377,6 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - Anthropic tool use reference: <https://docs.anthropic.com/en/docs/build-with-claude/tool-use>
 - Anthropic `tool_choice` reference: <https://docs.anthropic.com/en/docs/build-with-claude/tool-use/implement-tool-use#forcing-tool-use>
 - Mapbox Directions API (cycling and driving-traffic profiles): <https://docs.mapbox.com/api/navigation/directions/>
+- Geoapify Routing API (replaced Mapbox, see the 2026-12-30 amendment for #161): <https://apidocs.geoapify.com/docs/routing/>
 - `yfinance` package: <https://pypi.org/project/yfinance/>
 - Issues #113 (THINKING-origin cancel), #118 (this ADR).
