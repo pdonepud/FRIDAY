@@ -412,6 +412,49 @@ async def test_a_clock_that_moves_back_over_the_scheduled_time(rig, clock):
     assert [_day(t).day for t in job.runs] == [8, 9]
 
 
+@pytest.mark.parametrize("day_only", [False, True])
+async def test_a_retry_from_a_clock_that_was_ahead_does_not_hide_todays_run(rig, clock, day_only):
+    clock.time = pacific(2030, 1, 9, 10)
+    job = rig.job(SourceError("Down"), JobResult(), schedule=MORNING, day_only=day_only)
+    await rig.start()
+    await rig.step()
+    clock.time = pacific(2030, 1, 8, 10)
+    await rig.step()
+    assert job.runs[1:] == [pacific(2030, 1, 8, 10)]
+    assert rig.statuses() == ["ok", "retry"]
+    await rig.pass_time(DAY + HOUR, by=30 * MINUTE)
+    assert len(job.runs) == 3
+    assert rig.statuses() == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("day_only", [False, True])
+async def test_a_retry_from_a_clock_that_was_ahead_repeats_nothing(rig, clock, day_only):
+    down = SourceError("Down")
+    job = rig.job(JobResult(), down, JobResult(), schedule=MORNING, day_only=day_only)
+    await rig.start()
+    await rig.step()
+    clock.time = pacific(2030, 1, 9, 10)
+    await rig.step()
+    clock.time = pacific(2030, 1, 8, 10, 30)
+    await rig.pass_time(3 * HOUR, by=10 * MINUTE)
+    assert len(job.runs) == 2
+    assert rig.statuses() == ["ok", "retry"]
+
+
+async def test_changing_the_time_of_a_job_that_waits_for_a_retry(rig, clock):
+    clock.time = pacific(2030, 1, 8, 7, 20)
+    rig.job(SourceError("Down"), schedule=MORNING)
+    await rig.start()
+    await rig.step()
+    rig.jobs.clear()
+    job = rig.job(schedule=Daily(time(8), useful_for=5 * HOUR))
+    await rig.start()
+    await rig.pass_time(HOUR, by=10 * MINUTE)
+    assert job.runs == [pacific(2030, 1, 8, 8)]
+    # The old run and the new one, and nothing for the day before.
+    assert rig.statuses() == ["missed", "ok"]
+
+
 def _day(value):
     return value.astimezone(PACIFIC).date()
 

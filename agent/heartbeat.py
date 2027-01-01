@@ -514,9 +514,17 @@ class Heartbeat:
             pending is not None and job.day_only and _pacific_date(pending) == _pacific_date(latest)
         )
         # A next run later than ``following`` was set by a clock that was
-        # ahead. The latest one is tried instead, and the store knows if it
-        # has been done.
-        if pending is not None and latest < pending <= following and not same_run:
+        # ahead. So was one that waits for a retry before its time has come.
+        # The latest one is tried instead, and the store knows if it has
+        # been done.
+        early_retry = (
+            pending is not None
+            and pending > now
+            and state is not None
+            and state.last_outcome == "retry"
+        )
+        settled = pending is not None and latest < pending <= following
+        if settled and not same_run and not early_retry:
             return None
 
         if pending is not None and pending < latest and not same_run:
