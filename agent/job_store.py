@@ -40,6 +40,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Final, Literal
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -61,7 +62,13 @@ CLAIM_TIMEOUT: Final[timedelta] = timedelta(minutes=3)
 #: How long finished runs and closed notices are kept.
 RETENTION: Final[timedelta] = timedelta(days=30)
 
+#: How long to wait for another process's lock.
 _BUSY_TIMEOUT_S: Final[float] = 5.0
+
+#: That wait is made of steps this long. SQLite can't be interrupted during
+#: one, so cancelling a store call takes about this long.
+_LOCK_STEP_S: Final[float] = 0.1
+
 _PACIFIC: Final[ZoneInfo] = ZoneInfo("America/Los_Angeles")
 _MAX_TEXT: Final[int] = 300
 
@@ -323,9 +330,13 @@ class JobStore:
                 (self._token, _utc(now)),
             )
 
-    async def release(self) -> None:
-        """Drop this store's claims at once, so nobody waits for the timeout."""
-        async with _transaction(self._path) as db:
+    async def release(self, *, wait_for_lock: bool = True) -> None:
+        """Drop this store's claims at once, so nobody waits for the timeout.
+
+        Without ``wait_for_lock`` it gives up on a locked database almost at
+        once. The claims then expire after :data:`CLAIM_TIMEOUT`.
+        """
+        async with _transaction(self._path, wait_for_lock=wait_for_lock) as db:
             await db.execute("DELETE FROM instances WHERE token = ?", (self._token,))
 
     # -- Jobs and runs -----------------------------------------------------
@@ -395,12 +406,17 @@ class JobStore:
         notices: Sequence[NewNotice] = (),
         item_count: int | None = None,
         error_class: str | None = None,
+        recovered_source: str | None = None,
     ) -> bool:
         """End a claimed run and store everything it produced at once.
 
         Returns False, storing nothing, if the claim was lost. A day-only
         job keeps its retry time in memory, so ``retry_at`` is refused.
+        ``recovered_source`` allows a new failure notice the next time that
+        source fails.
         """
+        if recovered_source is not None and outcome != "ok":
+            raise ValueError("recovered_source is only for a run that worked")
         if error_class is not None:
             _identifier(error_class)
         async with _transaction(self._path) as db:
@@ -434,14 +450,30 @@ class JobStore:
             )
             if next_run is not None:
                 await _set_next_run(db, run["job_id"], next_run)
+            if recovered_source is not None:
+                await db.execute(
+                    "UPDATE notices SET recovered = 1 "
+                    "WHERE kind = 'source_failed' AND source = ? AND recovered = 0",
+                    (recovered_source,),
+                )
             for notice in notices:
                 await _add_notice(db, run, notice, stamp)
             return True
 
     async def record_missed(
-        self, job_id: str, scheduled: datetime, now: datetime, *, next_run: datetime | None = None
-    ) -> bool:
-        """Record a run as too late to be useful. False if it isn't free."""
+        self,
+        job_id: str,
+        scheduled: datetime,
+        now: datetime,
+        *,
+        next_run: datetime | None = None,
+        failed_source: str | None = None,
+    ) -> Literal["missed", "failed"] | None:
+        """Record a run as too late to be useful. None if it isn't free.
+
+        ``failed_source`` adds a failure notice for that source if the run
+        was tried before and failed. The answer is then "failed".
+        """
         async with _transaction(self._path) as db:
             day_only = await _is_day_only(db, job_id)
             key = _stamp(scheduled, day_only)
@@ -450,7 +482,7 @@ class JobStore:
             )
             # A retry that isn't due yet can still be given up on.
             if row is not None and row["status"] != "retry" and not await _can_take(db, row, now):
-                return False
+                return None
             await db.execute(
                 "INSERT INTO runs (job_id, run_key, day_only, status, finished) "
                 "VALUES (?, ?, ?, 'missed', ?) ON CONFLICT (job_id, run_key) DO UPDATE "
@@ -461,7 +493,11 @@ class JobStore:
             await db.execute("UPDATE jobs SET last_outcome = 'missed' WHERE job_id = ?", (job_id,))
             if next_run is not None:
                 await _set_next_run(db, job_id, next_run)
-            return True
+            if failed_source is None or row is None or row["error_class"] is None:
+                return "missed"
+            notice = NewNotice.source_failed(source=failed_source, code=row["error_class"])
+            await _add_notice(db, row, notice, _stamp(now, day_only))
+            return "failed"
 
     # -- Notices -----------------------------------------------------------
 
@@ -550,16 +586,6 @@ class JobStore:
                 changed += 1
             return changed
 
-    async def mark_source_recovered(self, source: str) -> bool:
-        """Allow a new failure notice the next time ``source`` fails."""
-        async with _transaction(self._path) as db:
-            cursor = await db.execute(
-                "UPDATE notices SET recovered = 1 "
-                "WHERE kind = 'source_failed' AND source = ? AND recovered = 0",
-                (source,),
-            )
-            return cursor.rowcount == 1
-
     async def _close(
         self, notice_id: int, now: datetime, status: NoticeStatus, allowed: str
     ) -> bool:
@@ -640,26 +666,43 @@ def _translated_errors() -> Iterator[None]:
 
 
 @asynccontextmanager
-async def _connect(path: Path) -> AsyncIterator[aiosqlite.Connection]:
+async def _connect(path: Path, timeout_s: float) -> AsyncIterator[aiosqlite.Connection]:
     # ``mode=rw``: plain SQLite would quietly replace a deleted database
     # with an empty one.
     name = path.absolute().as_posix()
     uri = f"file://{'' if name.startswith('/') else '/'}{quote(name)}?mode=rw"
     with _translated_errors():
-        async with aiosqlite.connect(
-            uri, uri=True, isolation_level=None, timeout=_BUSY_TIMEOUT_S
-        ) as db:
+        async with aiosqlite.connect(uri, uri=True, isolation_level=None, timeout=timeout_s) as db:
             db.row_factory = aiosqlite.Row
             yield db
 
 
 @asynccontextmanager
-async def _transaction(path: Path) -> AsyncIterator[aiosqlite.Connection]:
+async def _transaction(
+    path: Path, *, wait_for_lock: bool = True
+) -> AsyncIterator[aiosqlite.Connection]:
     """One write transaction. Leaving early closes it, which rolls back."""
-    async with _connect(path) as db:
-        await db.execute("BEGIN IMMEDIATE")
+    patience_s = _BUSY_TIMEOUT_S if wait_for_lock else 0.0
+    async with _connect(path, _LOCK_STEP_S) as db:
+        await _execute_when_free(db, "BEGIN IMMEDIATE", patience_s)
         yield db
-        await db.execute("COMMIT")
+        await _execute_when_free(db, "COMMIT", patience_s)
+
+
+async def _execute_when_free(db: aiosqlite.Connection, statement: str, patience_s: float) -> None:
+    """Try ``statement`` until the lock is free, at least once.
+
+    Only for ``BEGIN IMMEDIATE`` and ``COMMIT``: SQLite allows both to be
+    repeated, and nothing in between waits for a lock.
+    """
+    give_up_at = monotonic() + patience_s
+    while True:
+        try:
+            await db.execute(statement)
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or monotonic() >= give_up_at:
+                raise
 
 
 async def _one(
@@ -675,7 +718,7 @@ async def _bootstrap(path: Path) -> None:
         # data directory's ACL protects it.
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
 
-    async with _connect(path) as db:
+    async with _connect(path, _BUSY_TIMEOUT_S) as db:
         # Reading the version can work while other pages are damaged.
         check = await _one(db, "PRAGMA quick_check(1)")
         if check is None or check[0] != "ok":
