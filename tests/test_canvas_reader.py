@@ -348,7 +348,7 @@ def test_one_ctrl_c_during_a_5_mb_parse_exits_cleanly(tmp_path):
     assert float(out.split("<exit after ")[1].split(">")[0]) < 10, detail
 
     session = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
-    assert [turn["content"] for turn in session["turns"]][:2] == ["question", "Answer."]
+    assert [turn["content"] for turn in session["turns"]] == ["question", "Answer."]
 
 
 def test_the_reader_cannot_reach_the_network_by_itself():
