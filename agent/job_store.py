@@ -282,21 +282,27 @@ def default_job_db_path() -> Path:
     return get_data_dir() / JOB_DB_FILENAME
 
 
-async def open_job_store(*, now: datetime, path: Path | None = None) -> JobStore | None:
+async def open_job_store(
+    *, now: datetime, path: Path | None = None, lock_wait_s: float = _BUSY_TIMEOUT_S
+) -> JobStore | None:
     """Open the store, creating it if needed, and clean up old rows.
 
     Returns None after printing one line if the file can't be used. The
     caller then leaves the heartbeat off. The file is never replaced:
     it may be recoverable, or belong to a newer FRIDAY.
+
+    ``lock_wait_s`` is how long to wait in all for another process's lock.
+    Later calls on the store wait as long as usual.
     """
     where = JOB_DB_FILENAME
+    give_up_at = monotonic() + lock_wait_s
     try:
         path = path or default_job_db_path()
         where = str(path)
-        await _bootstrap(path)
+        await _bootstrap(path, lock_wait_s)
         store = JobStore(path, secrets.token_hex(8))
-        await store.beat(now)
-        await store.cleanup(now)
+        await store.beat(now, lock_wait_s=give_up_at - monotonic())
+        await store.cleanup(now, lock_wait_s=give_up_at - monotonic())
     except (JobStoreError, OSError) as exc:
         reason = str(exc) if isinstance(exc, JobStoreError) else type(exc).__name__
         print(
@@ -321,9 +327,9 @@ class JobStore:
 
     # -- This process ------------------------------------------------------
 
-    async def beat(self, now: datetime) -> None:
+    async def beat(self, now: datetime, *, lock_wait_s: float = _BUSY_TIMEOUT_S) -> None:
         """Keep this store's claims alive. Call first after a sleep."""
-        async with _transaction(self._path) as db:
+        async with _transaction(self._path, lock_wait_s=lock_wait_s) as db:
             await db.execute(
                 "INSERT INTO instances (token, beat_at) VALUES (?, ?) "
                 "ON CONFLICT (token) DO UPDATE SET beat_at = excluded.beat_at",
@@ -336,7 +342,8 @@ class JobStore:
         Without ``wait_for_lock`` it gives up on a locked database almost at
         once. The claims then expire after :data:`CLAIM_TIMEOUT`.
         """
-        async with _transaction(self._path, wait_for_lock=wait_for_lock) as db:
+        lock_wait_s = _BUSY_TIMEOUT_S if wait_for_lock else 0.0
+        async with _transaction(self._path, lock_wait_s=lock_wait_s) as db:
             await db.execute("DELETE FROM instances WHERE token = ?", (self._token,))
 
     # -- Jobs and runs -----------------------------------------------------
@@ -594,7 +601,7 @@ class JobStore:
 
     # -- Cleanup -----------------------------------------------------------
 
-    async def cleanup(self, now: datetime) -> None:
+    async def cleanup(self, now: datetime, *, lock_wait_s: float = _BUSY_TIMEOUT_S) -> None:
         """Remove finished runs and closed notices after :data:`RETENTION`.
 
         Held notices, claims and retries stay, and so does the notice for
@@ -602,7 +609,7 @@ class JobStore:
         """
         cutoff = now - RETENTION
         times = (_stamp(cutoff, True), _stamp(cutoff, False))
-        async with _transaction(self._path) as db:
+        async with _transaction(self._path, lock_wait_s=lock_wait_s) as db:
             await db.execute(
                 "DELETE FROM runs WHERE status IN ('ok', 'failed', 'missed') "
                 "AND finished < CASE WHEN day_only THEN ? ELSE ? END",
@@ -679,27 +686,28 @@ async def _connect(path: Path, timeout_s: float) -> AsyncIterator[aiosqlite.Conn
 
 @asynccontextmanager
 async def _transaction(
-    path: Path, *, wait_for_lock: bool = True
+    path: Path, *, lock_wait_s: float = _BUSY_TIMEOUT_S
 ) -> AsyncIterator[aiosqlite.Connection]:
     """One write transaction. Leaving early closes it, which rolls back."""
-    patience_s = _BUSY_TIMEOUT_S if wait_for_lock else 0.0
     async with _connect(path, _LOCK_STEP_S) as db:
-        await _execute_when_free(db, "BEGIN IMMEDIATE", patience_s)
+        await _execute_when_free(db, "BEGIN IMMEDIATE", lock_wait_s)
         yield db
-        await _execute_when_free(db, "COMMIT", patience_s)
+        await _execute_when_free(db, "COMMIT", lock_wait_s)
 
 
-async def _execute_when_free(db: aiosqlite.Connection, statement: str, patience_s: float) -> None:
+async def _execute_when_free(
+    db: aiosqlite.Connection, statement: str, patience_s: float
+) -> aiosqlite.Cursor:
     """Try ``statement`` until the lock is free, at least once.
 
-    Only for ``BEGIN IMMEDIATE`` and ``COMMIT``: SQLite allows both to be
-    repeated, and nothing in between waits for a lock.
+    Only for ``BEGIN IMMEDIATE``, ``COMMIT`` and a read outside a
+    transaction: SQLite allows these to be repeated, and nothing else waits
+    for a lock.
     """
     give_up_at = monotonic() + patience_s
     while True:
         try:
-            await db.execute(statement)
-            return
+            return await db.execute(statement)
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or monotonic() >= give_up_at:
                 raise
@@ -711,20 +719,22 @@ async def _one(
     return await (await db.execute(sql, params)).fetchone()
 
 
-async def _bootstrap(path: Path) -> None:
+async def _bootstrap(path: Path, lock_wait_s: float = _BUSY_TIMEOUT_S) -> None:
     """Create or migrate the database, or raise :class:`JobStoreError`."""
+    give_up_at = monotonic() + lock_wait_s
     if not path.exists():
         # Never readable by others, whatever the umask. On Windows the
         # data directory's ACL protects it.
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
 
-    async with _connect(path, _BUSY_TIMEOUT_S) as db:
+    async with _connect(path, _LOCK_STEP_S) as db:
         # Reading the version can work while other pages are damaged.
-        check = await _one(db, "PRAGMA quick_check(1)")
+        cursor = await _execute_when_free(db, "PRAGMA quick_check(1)", lock_wait_s)
+        check = await cursor.fetchone()
         if check is None or check[0] != "ok":
             raise JobStoreUnavailableError("it is damaged")
 
-    async with _transaction(path) as db:
+    async with _transaction(path, lock_wait_s=give_up_at - monotonic()) as db:
         version = await _read_version(db)
         if version > SCHEMA_VERSION:
             raise JobStoreUnavailableError("it was made by a newer version of FRIDAY")

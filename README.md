@@ -117,6 +117,7 @@ file at the repository root. `.env.example` is the template.
 | `FRIDAY_HOME_LOCATION`, `FRIDAY_WORK_LOCATION`, `FRIDAY_CAMPUS_LOCATION` | Commute places as `lat,lon`. Home and one other are needed | Google Maps: right-click the spot, copy the coordinates |
 | `FRIDAY_CAMPUS_VAN` | Campus van timetable (optional) | None: `Tue,Thu 08:00>09:00 2027-01-04..2027-03-12` (leaves > reaches Santa Cruz; `>09:00` is optional) |
 | `FRIDAY_COMMUTE_MODE`, `FRIDAY_EBIKE_SPEED_FACTOR` | `cycling` or `driving`; 0.5 to 2 (optional, default `cycling` and 1) | None |
+| `FRIDAY_HEARTBEAT_ENABLED` | Scheduled checks via `agent/proactive.py` (Tier 6, optional, off by default) | None: set it to `1` |
 
 Setup:
 
@@ -160,6 +161,13 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
   be used for ten minutes, or until the next search, and that list is not
   saved. The conversation is, including any place names and addresses that
   you or FRIDAY say in it.
+
+**Scheduled checks** (Tier 6) are off unless `FRIDAY_HEARTBEAT_ENABLED` is
+`1`. They run only while FRIDAY is open. There are no checks yet, so turning
+it on changes nothing you can see. Their state is in `jobs.db` in FRIDAY's
+data folder. If that file is damaged, in use or from a newer version, a
+`[jobs]` line says so and everything else works. With checks on, FRIDAY exits
+at most 10 seconds after Ctrl+C, even if one is stuck.
 
 Travel times and place search are
 [Powered by Geoapify](https://www.geoapify.com/), with data
@@ -241,7 +249,7 @@ FRIDAY is built in tiers. Each one has to work on its own before the next starts
 | 4a | Interrupting a reply | Working, one issue open |
 | 4 | Long-term memory and context | Working, one issue open |
 | 5 | Canvas, stocks and commute tools | Working, two issues open |
-| 6 | Speaking up first, on a schedule | Planned |
+| 6 | Speaking up first, on a schedule | In progress |
 | 7 | Asking before any action that matters | Planned |
 | 8 | Playbooks for multi-step routines | Planned |
 | 9 | Reading from [MoneyFlow](https://github.com/pdonepud/MoneyFlow) | Planned |

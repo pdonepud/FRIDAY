@@ -143,6 +143,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1066,6 +1067,36 @@ async def _classify_and_write(
         raise
     except Exception as exc:  # noqa: BLE001 — writer never surfaces to user
         _log.warning("classifier task: add_memory failed: %s", exc)
+
+
+def wait_for_writers(db_path: Path, timeout_s: float) -> sqlite3.Connection | None:
+    """Wait until no classifier task and no write to ``memory.db`` is left.
+
+    For a thread that is about to end the process (#168): it blocks. The
+    connection it returns holds SQLite's write lock, so nothing can start
+    writing while the caller keeps it. A cancelled task can leave its write
+    running in aiosqlite's thread, which only the lock shows.
+
+    None if that took longer than ``timeout_s`` or there is no database. A
+    write that is cut off then is rolled back when the file is next opened.
+    """
+    give_up_at = time.monotonic() + timeout_s
+    while any(not task.done() for task in list(_pending_tasks)):
+        if time.monotonic() >= give_up_at:
+            return None
+        time.sleep(0.02)
+    try:
+        db = sqlite3.connect(
+            f"{db_path.absolute().as_uri()}?mode=rw",  # never creates it
+            uri=True,
+            isolation_level=None,
+            timeout=max(0.0, give_up_at - time.monotonic()),
+            check_same_thread=False,
+        )
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error:
+        return None
+    return db
 
 
 def schedule_memory_classification(

@@ -290,10 +290,11 @@ def register_shutdown_save(buffer: ConversationBuffer, path: Path) -> None:
     atexit.register(_run_save, buffer, path)
 
 
-def save_before_cleanup(buffer: ConversationBuffer, path: Path) -> None:
+def save_before_cleanup(buffer: ConversationBuffer, path: Path) -> bool:
     """Save now, ahead of shutdown work that could get stuck (#149).
 
-    Call once the conversation is over. Never raises.
+    Call once the conversation is over. Never raises. Returns whether the
+    file was written.
 
     A successful save removes the ``atexit`` one. If this process then
     hangs, a second FRIDAY may write a newer ``session.json``, and a late
@@ -302,6 +303,8 @@ def save_before_cleanup(buffer: ConversationBuffer, path: Path) -> None:
 
     Removes every registered save: a process has only one session.
     """
-    if _run_save(buffer, path):
+    saved = _run_save(buffer, path)
+    if saved:
         atexit.unregister(_run_save)
         _registered.clear()
+    return saved

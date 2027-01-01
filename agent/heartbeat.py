@@ -2,7 +2,7 @@
 
 The engine is given its store, clock, jobs and notice signal. It imports
 nothing from the loops, audio, push-to-talk, the tools or Claude, so
-another host can run it later (#132). Nothing starts it until #168.
+another host can run it later (#132). :mod:`agent.proactive` starts it.
 
 :meth:`Heartbeat.tick` does one check. It never sleeps and never waits for
 a job, which runs as a task of its own. :meth:`Heartbeat.run` repeats it.
@@ -324,7 +324,8 @@ class Heartbeat:
         except JobStoreUnavailableError as exc:
             return str(exc)
         except Exception as exc:
-            _log.warning("heartbeat stopped: %s", type(exc).__name__)
+            # Not a warning: whoever runs this prints the reason.
+            _log.info("heartbeat stopped: %s", type(exc).__name__)
             return f"unexpected {type(exc).__name__}"
         finally:
             await self._stop()
