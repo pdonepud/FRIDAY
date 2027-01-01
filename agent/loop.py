@@ -28,8 +28,8 @@ User and assistant turns are appended as :class:`agent.buffer.Turn`
 objects; ``stream_turn`` consumes ``buffer.as_messages()`` at call
 time. Every ``messages.pop()`` site
 from #55's error-recovery scaffolding migrates to
-``buffer.pop_last()`` one-for-one; the recovery structure is
-unchanged.
+``buffer.pop_last()``. ``text_loop`` has a single one, in a
+``finally`` (#177).
 
 ## Writer wiring (#78 via #101)
 
@@ -747,7 +747,7 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     """Tier-2-preserved keyboard REPL. ``run()`` dispatches here on ``--text``.
 
     Exit codes:
-        0 — Ctrl+C or EOF at the prompt.
+        0 — Ctrl+C at the prompt or during a turn, or EOF.
         2 — unrecoverable auth failure mid-session.
 
     Assumes ``run()`` has already loaded ``.env`` and verified
@@ -771,28 +771,33 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 continue
 
             # --- append user turn + fire writer ----------------------
-            buffer.append(Turn(role="user", content=user))
-            # #78 writer paths fire after the Turn lands on the buffer
-            # so ``_prior_assistant_text`` sees the previous assistant
-            # Turn as context (or None on the first turn). #101 CR R2
-            # F1: the call-site wrapper catches any non-cancel
-            # exception so a disk / permission failure in
-            # ``default_memory_db_path`` never breaks the conversation.
-            await _try_process_turn_for_memory(user, buffer)
-
-            # --- send it and stream the reply ------------------------
-            # #79: context assembly builds the (system, messages) pair
-            # per ADR-0007 — memories retrieved + budget-pruned, buffer
-            # pruned chronologically, role-alternation defended at the
-            # call boundary. Replaces the ad-hoc #101 CR R2
-            # ``_as_user_first_messages`` strip.
-            assembled_system, assembled_messages = await build_messages(
-                user, buffer, system_prompt, tool_schemas=registry.spec_for_claude()
-            )
-            print("friday > ", end="", flush=True)
-            chunks: list[str] = []
-            after_tool = False
+            # #177: every way out of the try below drops the question
+            # if it is still the last turn, i.e. it was not answered.
+            # That is the only pop, so it cannot happen twice.
+            question = Turn(role="user", content=user)
+            login_failed = False
+            buffer.append(question)
             try:
+                # #78 writer paths fire after the Turn lands on the buffer
+                # so ``_prior_assistant_text`` sees the previous assistant
+                # Turn as context (or None on the first turn). #101 CR R2
+                # F1: the call-site wrapper catches any non-cancel
+                # exception so a disk / permission failure in
+                # ``default_memory_db_path`` never breaks the conversation.
+                await _try_process_turn_for_memory(user, buffer)
+
+                # --- send it and stream the reply ------------------------
+                # #79: context assembly builds the (system, messages) pair
+                # per ADR-0007 — memories retrieved + budget-pruned, buffer
+                # pruned chronologically, role-alternation defended at the
+                # call boundary. Replaces the ad-hoc #101 CR R2
+                # ``_as_user_first_messages`` strip.
+                assembled_system, assembled_messages = await build_messages(
+                    user, buffer, system_prompt, tool_schemas=registry.spec_for_claude()
+                )
+                print("friday > ", end="", flush=True)
+                chunks: list[str] = []
+                after_tool = False
                 # stream_turn's caller contract: always consume inside
                 # aclosing, so every exit path closes the HTTP stream
                 # and cancels an in-flight tool.
@@ -820,12 +825,11 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                     # #139: an empty assistant turn is useless as
                     # context. Drop the pair, as voice_loop does.
                     print("[no reply]")
-                    buffer.pop_last()
             except (KeyboardInterrupt, asyncio.CancelledError):
-                # #55 D3 (R4): mid-stream Ctrl+C. Under asyncio.run
+                # #55 D3 (R4): Ctrl+C before or during the reply. Under asyncio.run
                 # (the only driver today) SIGINT delivers via main-
                 # task cancellation → CancelledError at the next
-                # await inside stream_turn. KeyboardInterrupt is
+                # await in the try. KeyboardInterrupt is
                 # kept defensively for alternate drivers that don't
                 # install Runner's SIGINT handler. Text REPL users
                 # expect Ctrl+C to end the session (not interrupt
@@ -836,20 +840,21 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 return 0
             except AuthenticationError:
                 print("\n[auth] ANTHROPIC_API_KEY isn't working. Check your .env and restart.")
+                login_failed = True
                 return 2
             except RateLimitError:
                 print("\n[rate] Hit the rate limit — give it a moment.")
-                buffer.pop_last()
             except (APIConnectionError, NetworkError):
                 # NetworkError covers mid-stream httpx2.TransportError
                 # drops the SDK does NOT translate into
                 # APIConnectionError (see agent/claude.py; verified
                 # empirically in #55 D4).
                 print("\n[net] Can't reach Claude right now — check your connection.")
-                buffer.pop_last()
             except Exception as e:  # noqa: BLE001 — final safety net for text loop
                 print(f"\n[err] {type(e).__name__}: {e}")
-                buffer.pop_last()
+            finally:
+                if not login_failed and list(buffer)[-1] is question:
+                    buffer.pop_last()
     finally:
         # #101: best-effort drain so classifier writes get a chance to
         # finish on clean exit. See module docstring §Shutdown ordering.

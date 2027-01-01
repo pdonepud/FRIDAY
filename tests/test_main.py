@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import gc
+import itertools
 import json
 import os
 import signal
@@ -440,6 +441,168 @@ def test_a_hold_ending_during_the_teardown_leaves_it_protected(monkeypatch, defa
     gc.collect()
     assert log == ["cleaned up"]
     assert signal.getsignal(signal.SIGINT) is default_sigint
+
+
+@pytest.mark.parametrize(
+    ("during", "code"),
+    [
+        # Before the request is sent.
+        ("memory", 0),
+        ("context", 0),
+        ("reply", 0),
+        ("tool", 0),
+        # A second press while the first is being handled.
+        ("goodbye", 130),
+        # While a network error is handled: the cancel lands on question 3.
+        ("network_error", 0),
+    ],
+)
+def test_ctrl_c_in_text_mode_saves_only_completed_turns(
+    monkeypatch, capsys, default_sigint, mock_claude_client, during, code
+):
+    """#177: the unanswered question must not be there at the next start."""
+    import agent.loop
+
+    pressed_during: list[str] = []
+
+    async def _press_and_wait(where):
+        pressed_during.append(where)
+        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+        await asyncio.Event().wait()
+
+    def _press_on_second_call(name, where):
+        real = getattr(agent.loop, name)
+        calls = itertools.count(1)
+
+        async def _wrapped(*args, **kwargs):
+            if next(calls) == 2:
+                await _press_and_wait(where)
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(agent.loop, name, _wrapped)
+
+    async def _run_tool(_inp):
+        await _press_and_wait("tool")
+
+    async def _unfinished_reply():
+        yield "Let me "
+        if during == "network_error":
+            raise agent.loop.NetworkError("dropped")
+        await _press_and_wait("reply")
+
+    def _print(*args, **kwargs):
+        text = str(args[0]) if args else ""
+        if (during == "goodbye" and "[goodbye]" in text) or (
+            during == "network_error" and "[net]" in text
+        ):
+            pressed_during.append(during)
+            signal.raise_signal(signal.SIGINT)
+        print(*args, **kwargs)
+
+    if during == "memory":
+        _press_on_second_call("process_turn_for_memory", "memory")
+    elif during == "context":
+        _press_on_second_call("build_messages", "context")
+    monkeypatch.setattr(agent.loop, "print", _print, raising=False)
+    reply = None if during == "tool" else _unfinished_reply()
+    _script_text_session(monkeypatch, mock_claude_client, _run_tool, reply)
+
+    assert _run_text_session() == (code, ["question 1", "Answer 1."])
+    assert pressed_during == (["reply", "goodbye"] if during == "goodbye" else [during])
+    # The second press interrupts the goodbye itself.
+    assert capsys.readouterr().out.count("[goodbye]") == (0 if during == "goodbye" else 1)
+
+
+def test_text_mode_drops_the_question_when_building_the_request_fails(
+    monkeypatch, capsys, default_sigint, mock_claude_client
+):
+    """#177: the session goes on, as after any other failed reply."""
+    import agent.loop
+
+    real = agent.loop.build_messages
+    calls = itertools.count(1)
+
+    async def _build(*args, **kwargs):
+        if next(calls) == 2:
+            raise ValueError("bad context")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(agent.loop, "build_messages", _build)
+
+    async def _reply():
+        yield "Answer 3."
+
+    _script_text_session(monkeypatch, mock_claude_client, None, _reply())
+
+    assert _run_text_session() == (0, ["question 1", "Answer 1.", "question 3", "Answer 3."])
+    assert "[err] ValueError: bad context" in capsys.readouterr().out
+
+
+def test_text_mode_failed_login_still_keeps_the_question(
+    monkeypatch, default_sigint, mock_claude_client
+):
+    """Out of scope for #177, so unchanged."""
+    from unittest.mock import MagicMock
+
+    from agent.claude import AuthenticationError
+
+    async def _reply():
+        raise AuthenticationError("401", response=MagicMock(), body=None)
+        yield
+
+    _script_text_session(monkeypatch, mock_claude_client, None, _reply())
+
+    assert _run_text_session() == (2, ["question 1", "Answer 1.", "question 2"])
+
+
+def _script_text_session(monkeypatch, client, run_tool, second_reply):
+    """Three questions, then EOF. The first is answered.
+
+    The next request streams ``second_reply``, or calls a tool if that
+    is None.
+    """
+    from anthropic.types import ToolUseBlock
+
+    from agent import claude
+    from tests.test_claude import _registry_with, _script_rounds
+
+    async def _noop(*_args):
+        return None
+
+    call = ToolUseBlock(id="toolu_1", name="lookup", input={}, type="tool_use")
+    second = ([], "end_turn", []) if second_reply else (["Let me check."], "tool_use", [call])
+    contexts = _script_rounds(client, [(["Answer 1."], "end_turn", []), second])
+    if second_reply:
+        contexts[1].__aenter__.return_value.text_stream = second_reply
+
+    questions = iter(["question 1", "question 2", "question 3"])
+
+    def _input(_prompt):
+        try:
+            return next(questions)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", _input)
+    monkeypatch.setattr("sys.argv", ["agent", "--text"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("agent.loop.load_dotenv", lambda: None)
+    monkeypatch.setattr("agent.loop.warm_encoder", _noop)
+    monkeypatch.setattr("agent.context._encoder_available", False)
+    monkeypatch.setattr("agent.memory.classify_turn_for_memory", _noop)
+    monkeypatch.setattr("agent.loop.stream_turn", claude.stream_turn)
+    registry = _registry_with("lookup", run_tool)
+    monkeypatch.setattr("agent.loop.ToolRegistry", lambda _tools: registry)
+
+
+def _run_text_session():
+    """Run the real ``main()``: ``(exit code, contents of the saved turns)``."""
+    import agent.__main__ as agent_main
+    from agent.session import default_session_path
+
+    code = agent_main.main()
+    session = json.loads(default_session_path().read_text(encoding="utf-8"))
+    return code, [turn["content"] for turn in session["turns"]]
 
 
 def test_main_puts_the_handler_back_when_closing_fails(monkeypatch, default_sigint):

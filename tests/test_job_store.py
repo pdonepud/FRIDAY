@@ -322,6 +322,21 @@ async def test_a_locked_database_is_only_busy(store, path, monkeypatch, capsys):
     await store.beat(T0)
 
 
+@pytest.mark.parametrize("lock", ["BEGIN IMMEDIATE", "BEGIN"])
+async def test_a_short_lock_is_waited_out(store, path, monkeypatch, lock):
+    """A writer holds up the start of a transaction, a reader its end."""
+    monkeypatch.setattr(job_store, "_LOCK_STEP_S", 0.01)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute(lock)
+    holder.execute("SELECT * FROM jobs").fetchall()
+    beat = asyncio.create_task(store.beat(T0 + DAY))
+    await asyncio.sleep(0.1)  # several steps
+    assert not beat.done()
+    holder.close()
+    await beat
+    assert query(path, "SELECT beat_at FROM instances") == [((T0 + DAY).isoformat(),)]
+
+
 def test_conversation_and_memory_work_with_a_damaged_job_store(tmp_path):
     """A real ``run()`` in text mode. #168 repeats this with the heartbeat on."""
     script = textwrap.dedent(
@@ -469,6 +484,21 @@ async def test_missed_runs(store, path):
     assert await store.record_missed("due_soon", T0 + DAY, T0)
 
 
+async def test_a_missed_run_that_had_failed_can_leave_a_notice(store, path):
+    source = {"failed_source": "canvas"}
+    assert await store.record_missed("due_soon", T0, T0, **source) == "missed"
+    for day in (1, 2):
+        run = await store.claim_run("due_soon", T0 + day * DAY, T0)
+        await store.finish_run(run, "retry", T0, error_class="Down")
+    assert await store.record_missed("due_soon", T0 + DAY, T0) == "missed"
+    assert await store.list_notices() == []
+    assert await store.record_missed("due_soon", T0 + 2 * DAY, T0, **source) == "failed"
+    # Closed already, so there is nothing more to say.
+    assert await store.record_missed("due_soon", T0 + 2 * DAY, T0, **source) is None
+    (notice,) = await store.list_notices()
+    assert (notice.kind, notice.source, notice.code) == ("source_failed", "canvas", "Down")
+
+
 async def test_jobs(store):
     await store.set_next_run("due_soon", T0)
     await store.register_job("due_soon")
@@ -561,8 +591,15 @@ async def test_one_notice_per_failing_source(store, path):
     await store.cleanup(T0 + 365 * DAY)
     assert await add(store, failed) == []
 
-    assert await store.mark_source_recovered("canvas")
-    assert not await store.mark_source_recovered("canvas")
+    run = await store.claim_run("due_soon", T0 + DAY, T0)
+    works = {"recovered_source": "canvas"}
+    with pytest.raises(ValueError, match="worked"):
+        await store.finish_run(run, "failed", T0, **works)
+    # A result that is refused doesn't count as a success.
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.finish_run(run, "ok", T0, notices=[NewNotice("briefing")], **works)
+    assert await add(store, failed) == []
+    assert await store.finish_run(run, "ok", T0, **works)
     assert len(await add(store, failed)) == 1
 
 
