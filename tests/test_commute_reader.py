@@ -214,6 +214,23 @@ async def test_no_van_today_sends_nothing(now, van, problem, env):
     assert geoapify.requests == []
 
 
+@pytest.mark.parametrize(
+    ("env", "notes"),
+    [
+        ({"FRIDAY_CAMPUS_VAN": ""}, ("No van schedule set (FRIDAY_CAMPUS_VAN).",)),
+        (ARRIVES, ()),
+    ],
+    ids=["no_schedule", "not_a_van_day"],
+)
+async def test_unset_schedule_has_a_note_and_is_still_complete(env, notes):
+    """The van is optional, so a reading without one lacks nothing."""
+    geoapify = Geoapify()
+    reading = await read(TODAY, geoapify, now=_SUNDAY, **env)
+    assert reading.notes == notes
+    assert (reading.status, reading.complete) == (Status.NO_VAN_TODAY, True)
+    assert geoapify.requests == []
+
+
 async def test_today_is_the_pacific_day():
     late = pacific(4, 23)  # already Tuesday in UTC
     assert (await read(TODAY, now=late, **ARRIVES)).status is Status.NO_VAN_TODAY

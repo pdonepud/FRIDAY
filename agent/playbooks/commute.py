@@ -451,8 +451,11 @@ def _goal_van(schedule: VanSchedule | None, word: str | None, now: datetime) -> 
 
 def _goal_today(schedule: VanSchedule | None, now: datetime) -> Goal:
     """The goal for today's van. Never plans for another day's."""
+    if schedule is None:
+        # A note, not a gap: the setting is optional, so nothing is missing.
+        return Goal(None, notes=(_NO_SCHEDULE,))
     today = now.astimezone(_PACIFIC).date()
-    if schedule is None or not schedule.runs_on(today):
+    if not schedule.runs_on(today):
         return Goal(None)
     van = schedule.van_on(today)
     if van.leaves <= now:
