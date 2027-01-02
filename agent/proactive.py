@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Final
 
@@ -53,11 +53,15 @@ def scheduled_jobs(registry: ToolRegistry) -> Sequence[Job]:
     return ()
 
 
-def start_heartbeat(store: JobStore, registry: ToolRegistry) -> asyncio.Task[None] | None:
-    """Run the heartbeat beside the conversation. None if it can't start."""
+def start_heartbeat(
+    store: JobStore, registry: ToolRegistry, on_notices: Callable[[], None]
+) -> asyncio.Task[None] | None:
+    """Run the heartbeat beside the conversation. None if it can't start.
+
+    ``on_notices`` is called after notices were stored.
+    """
     try:
-        # Nothing delivers notices yet (#170), so nobody needs the signal.
-        heartbeat = Heartbeat(store, SystemClock(), scheduled_jobs(registry), lambda: None)
+        heartbeat = Heartbeat(store, SystemClock(), scheduled_jobs(registry), on_notices)
     except Exception as exc:
         print(f"[jobs] Can't start: {type(exc).__name__}. {_OFF}")
         return None

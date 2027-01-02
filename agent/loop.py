@@ -102,6 +102,7 @@ from agent.claude import (
     stream_turn,
 )
 from agent.context import build_messages, warm_encoder
+from agent.delivery import TextDelivery
 from agent.events import BargeInEvent, TextDelta, ToolFinished, ToolStarted, TurnEnd
 
 # ``_pending_tasks`` is a private module-level attribute of
@@ -120,6 +121,7 @@ from agent.memory_cli import build_memory_subparser, run_memory_cli
 from agent.notices import Mute
 from agent.notices_cli import build_notices_subparser, run_notices_cli
 from agent.proactive import open_jobs, start_heartbeat, stop_heartbeat
+from agent.prompt import Prompt, open_prompt
 from agent.session import (
     default_session_path,
     load_session,
@@ -754,12 +756,37 @@ def _round_separator(prior: list[str], text: str) -> str:
     return " "
 
 
-async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
+async def _ask(delivery: TextDelivery, prompt: Prompt | None) -> str:
+    """Read one line with the heartbeat on, and deliver notices around it.
+
+    Without a ``prompt`` this blocks the event loop like ``input()`` always
+    did, so notices come only before it.
+    """
+    await delivery.before_prompt()
+    if prompt is None:
+        return input("you > ")
+    watcher = asyncio.create_task(delivery.while_waiting(prompt.print_above))
+    try:
+        return await prompt.ask("you > ")
+    finally:
+        # Wait for it, or it could still print while FRIDAY replies.
+        watcher.cancel()
+        await asyncio.wait({watcher})
+
+
+async def text_loop(
+    buffer: ConversationBuffer, registry: ToolRegistry, delivery: TextDelivery | None = None
+) -> int:
     """Tier-2-preserved keyboard REPL. ``run()`` dispatches here on ``--text``.
 
     Exit codes:
-        0 — Ctrl+C at the prompt or during a turn, or EOF.
+        0 — Ctrl+C during a turn or at ``input()``, or EOF. ``run()`` makes
+            it 130 for a press at ``input()``.
         2 — unrecoverable auth failure mid-session.
+        130 — Ctrl+C at the prompt with ``delivery``.
+
+    ``delivery`` is None with the heartbeat off. The prompt is then a plain
+    ``input()``, as it was before #170.
 
     Assumes ``run()`` has already loaded ``.env`` and verified
     ``ANTHROPIC_API_KEY`` is present, and loaded ``buffer`` via
@@ -768,13 +795,21 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
     """
     system_prompt = build_system_prompt(registry)
     print(_BANNER)
+    prompt = None if delivery is None else open_prompt()
     try:
         while True:
             # --- prompt for a user turn ------------------------------
             try:
-                # sync input() is deliberate — text REPL has no
-                # concurrent coroutines and pauses on stdin by design.
-                user = input("you > ").strip()
+                if delivery is None:
+                    # Nothing else runs, so this may block the event loop.
+                    user = input("you > ").strip()
+                else:
+                    user = (await _ask(delivery, prompt)).strip()
+            except asyncio.CancelledError:
+                # Ctrl+C. This uses up the cancel that makes run() return
+                # 130 after input(), so the code is given here.
+                print(_GOODBYE)
+                return EXIT_INTERRUPTED
             except (KeyboardInterrupt, EOFError):
                 print(_GOODBYE)
                 return 0
@@ -2226,6 +2261,7 @@ async def run() -> int:
     )
     buffer: ConversationBuffer | None = None
     heartbeat: asyncio.Task[None] | None = None
+    delivery: TextDelivery | None = None
     try:
         session_path = default_session_path()
         # #101: load the buffer ONCE — the same instance flows into
@@ -2235,13 +2271,18 @@ async def run() -> int:
         await _init_memory_db()
         await warm_encoder()
         if job_store is not None:
-            heartbeat = start_heartbeat(job_store, registry)
+            # Voice mode doesn't deliver yet (#171), so it ignores the signal.
+            delivery = TextDelivery(job_store)
+            heartbeat = start_heartbeat(job_store, registry, delivery.signal)
         if heartbeat is not None:
             exit_limit.begin(
                 functools.partial(save_before_cleanup, buffer, session_path),
                 functools.partial(wait_for_writers, default_memory_db_path()),
             )
-        code = await (text_loop if text_mode else voice_loop)(buffer, registry)
+        if text_mode and heartbeat is not None:
+            code = await text_loop(buffer, registry, delivery)
+        else:
+            code = await (text_loop if text_mode else voice_loop)(buffer, registry)
         exit_limit.session_ends(code)
     finally:
         with hold_sigint() as hold:

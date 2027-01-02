@@ -17,7 +17,16 @@ from zoneinfo import ZoneInfo
 
 from agent.job_store import JobStore, Notice, NoticeStatus
 
-__all__ = ["ALL", "CURRENT", "Change", "Mute", "change_notices", "clean", "notice_line"]
+__all__ = [
+    "ALL",
+    "CURRENT",
+    "Change",
+    "Mute",
+    "change_notices",
+    "clean",
+    "notice_line",
+    "notice_text",
+]
 
 #: What "my notices" means. A missed briefing stays listed until the store's
 #: 30-day cleanup, because it can't be dismissed.
@@ -81,18 +90,21 @@ def _when(at: datetime) -> str:
     return f"{at:%a %b} {at.day}, {clock}"
 
 
-def notice_line(notice: Notice) -> str:
-    """One notice on one line, whatever its title contains."""
+def notice_text(notice: Notice) -> str:
+    """What a notice says, on one line, whatever its title contains."""
     if notice.kind == "briefing":
-        text = f"Morning briefing for {notice.created}"
-    elif notice.kind == "source_failed":
+        return f"Morning briefing for {notice.created}"
+    if notice.kind == "source_failed":
         state = "It works again now" if notice.recovered else "It hasn't worked since"
-        text = f"FRIDAY couldn't check {notice.source} ({notice.code}). {state}"
-    else:
-        course = "course unknown" if notice.course is None else _quote(notice.course)
-        label = "Deadline passed" if notice.kind == "deadline_passed" else "Due"
-        text = f"{label} {_when(notice.due_at)} | {_quote(notice.title)} | {course}"
-    return f"#{notice.id} | {_STATUS[notice.status]} | {text}"
+        return f"FRIDAY couldn't check {notice.source} ({notice.code}). {state}"
+    course = "course unknown" if notice.course is None else _quote(notice.course)
+    label = "Deadline passed" if notice.kind == "deadline_passed" else "Due"
+    return f"{label} {_when(notice.due_at)} | {_quote(notice.title)} | {course}"
+
+
+def notice_line(notice: Notice) -> str:
+    """One notice in a list, with its number and status."""
+    return f"#{notice.id} | {_STATUS[notice.status]} | {notice_text(notice)}"
 
 
 @dataclass(frozen=True)

@@ -98,7 +98,7 @@ def _instances():
 
 
 async def test_it_runs_without_jobs_and_frees_its_claims(store, capsys):
-    task = proactive.start_heartbeat(store, ToolRegistry([]))
+    task = proactive.start_heartbeat(store, ToolRegistry([]), lambda: None)
     await asyncio.sleep(0.2)
     assert not task.done()
     assert await proactive.stop_heartbeat(task) is False
@@ -109,7 +109,7 @@ async def test_it_runs_without_jobs_and_frees_its_claims(store, capsys):
 
 async def test_an_error_at_the_start_is_one_line(monkeypatch, store, capsys):
     monkeypatch.setattr(proactive, "scheduled_jobs", lambda _registry: 1 / 0)
-    assert proactive.start_heartbeat(store, ToolRegistry([])) is None
+    assert proactive.start_heartbeat(store, ToolRegistry([]), lambda: None) is None
     out = capsys.readouterr().out
     assert out.startswith("[jobs] Can't start: ZeroDivisionError.")
     assert out.count("\n") == 1
@@ -127,7 +127,7 @@ async def test_a_heartbeat_that_stops_says_so_once(monkeypatch, store, capsys, h
 
         monkeypatch.setattr(Heartbeat, "run", broken)
         reason = "unexpected RuntimeError"
-    task = proactive.start_heartbeat(store, ToolRegistry([]))
+    task = proactive.start_heartbeat(store, ToolRegistry([]), lambda: None)
     await asyncio.wait({task}, timeout=5)
     assert task.exception() is None
     assert capsys.readouterr().out == f"[jobs] Stopped: {reason}. {proactive._OFF}\n"
@@ -148,7 +148,7 @@ async def test_a_second_cancel_does_not_keep_the_claims(monkeypatch, store):
 
     job = Job("probe", "probe", Every(timedelta(hours=1)), slow_to_end)
     monkeypatch.setattr(proactive, "scheduled_jobs", lambda _registry: [job])
-    task = proactive.start_heartbeat(store, ToolRegistry([]))
+    task = proactive.start_heartbeat(store, ToolRegistry([]), lambda: None)
     await started.wait()
     await asyncio.sleep(0.1)
     task.cancel()
@@ -217,7 +217,7 @@ def text_run(monkeypatch):
     async def noop(*_args):
         return None
 
-    async def conversation(_buffer, _registry):
+    async def conversation(_buffer, _registry, _delivery=None):
         await asyncio.sleep(0.2)
         steps.append("talked")
         return 0
@@ -285,6 +285,7 @@ async def test_run_works_without_a_usable_database(text_run, monkeypatch, capsys
 # -- One Ctrl+C with a stuck job, in the real process ----------------------
 
 _TEXT = {"turns": [None], "text": True}
+_PROMPT = {**_TEXT, "prompt": True}
 _VOICE = {"turns": [None]}
 #: id: (plan, exit code). One press at idle exits 0 in voice mode and 130
 #: at the text prompt, as it does without the heartbeat.
@@ -312,6 +313,11 @@ _STUCK = {
         },
         130,
     ),
+    # The same with the prompt that is used in a terminal (#170).
+    "prompt": ({**_PROMPT, "job": "off", "tool_close_s": 0.05}, 130),
+    "prompt-task": ({**_PROMPT, "job": "task", "tool_close_s": 0.05}, 130),
+    "prompt-thread": ({**_PROMPT, "job": "thread", "tool_close_s": 0.05}, 130),
+    "worst-case-prompt": ({**_PROMPT, "job": "task", "locked": True, "tool_close_s": 60}, 130),
     "worst-case-text": ({**_TEXT, "job": "task", "locked": True, "tool_close_s": 60}, 130),
     "memory-write": ({**_VOICE, "job": "thread", "memory_write_s": 5}, 0),
     # The first press only stops a reply, 4 s before the one that exits.
@@ -321,6 +327,9 @@ _STUCK = {
     ),
     "save-fails-once": ({**_VOICE, "job": "thread", "save_fails": True}, 0),
 }
+
+#: Those that read with ``input()``, because a child has no terminal.
+_BLOCKING = {name for name, (plan, _) in _STUCK.items() if "text" in plan and "prompt" not in plan}
 
 
 @pytest.fixture(scope="module")
@@ -358,6 +367,7 @@ def test_one_ctrl_c_ends_a_session_with_a_stuck_job(stuck_children, scenario):
         assert ended_at - presses[-1] > 8, detail
     # Printed to a pipe, so it is only there if the output was flushed.
     assert result.stdout.count("[goodbye]") == 1, detail
+    assert ("<blocking input>" in result.stdout) == (scenario in _BLOCKING), detail
     assert float((data_dir / "stop_s").read_text()) < 1.2, detail
     session = json.loads((data_dir / "session.json").read_text(encoding="utf-8"))
     assert [t["content"] for t in session["turns"]] == ["question 1", "Answer 1."]
