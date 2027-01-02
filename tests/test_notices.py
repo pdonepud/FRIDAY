@@ -530,6 +530,24 @@ async def test_an_unreadable_folder_is_reported_by_class_name(monkeypatch, capsy
     assert capsys.readouterr().err == "error: can't use the notices database: PermissionError.\n"
 
 
+@pytest.mark.parametrize("argv", [("list", "--format", "json"), ("dismiss", 1), ("restore", 1)])
+async def test_a_database_without_access_is_not_reported_as_missing(
+    store, monkeypatch, capsys, argv
+):
+    real_stat = Path.stat
+
+    def denied(path, **kwargs):
+        if path.name == "jobs.db":
+            raise PermissionError(13, "private text")
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    monkeypatch.setattr(Path, "exists", lambda _path: False)  # as from Python 3.14
+    assert await cli(*argv) == 1
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", "error: can't use the notices database: PermissionError.\n")
+
+
 async def test_without_a_database_nothing_is_created(capsys):
     assert await cli("list") == 0
     assert await cli("list", "--format", "json") == 0

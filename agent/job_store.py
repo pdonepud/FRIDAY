@@ -912,7 +912,10 @@ async def open_existing_job_store(path: Path | None = None) -> JobStore | None:
     the store can list, dismiss and restore, but can't claim anything.
     """
     path = path or default_job_db_path()
-    if not path.exists():
+    try:
+        # Not exists(): from Python 3.14 it also returns False without access.
+        path.stat()
+    except FileNotFoundError:
         return None
     await _bootstrap(path)
     return JobStore(path, secrets.token_hex(8))
