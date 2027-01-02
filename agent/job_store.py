@@ -899,3 +899,23 @@ def _to_notice(row: aiosqlite.Row) -> Notice:
         announced=row["announced"],
         closed=row["closed"],
     )
+
+
+# -- Command line ----------------------------------------------------------
+
+
+async def open_existing_job_store(path: Path | None = None) -> JobStore | None:
+    """Open the store for one command, or return None if there isn't one yet.
+
+    Unlike :func:`open_job_store` it creates no file, removes no old rows,
+    prints nothing and raises :class:`JobStoreError`. It doesn't beat, so
+    the store can list, dismiss and restore, but can't claim anything.
+    """
+    path = path or default_job_db_path()
+    try:
+        # Not exists(): from Python 3.14 it also returns False without access.
+        path.stat()
+    except FileNotFoundError:
+        return None
+    await _bootstrap(path)
+    return JobStore(path, secrets.token_hex(8))

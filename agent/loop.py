@@ -117,6 +117,8 @@ from agent.memory import (
     wait_for_writers,
 )
 from agent.memory_cli import build_memory_subparser, run_memory_cli
+from agent.notices import Mute
+from agent.notices_cli import build_notices_subparser, run_notices_cli
 from agent.proactive import open_jobs, start_heartbeat, stop_heartbeat
 from agent.session import (
     default_session_path,
@@ -129,6 +131,7 @@ from agent.system_prompt import build_system_prompt
 from agent.tools import ToolRegistry
 from agent.tools.canvas import canvas_tools
 from agent.tools.commute import commute_tools
+from agent.tools.notices import notice_tools
 from agent.tools.stocks import stock_tools
 from agent.turn_state import TurnState, TurnStateMachine
 
@@ -2160,6 +2163,7 @@ async def run() -> int:
     # argparse. See ``agent/memory_cli.py`` for the sub-subparsers.
     subparsers = parser.add_subparsers(dest="subcommand", required=False)
     build_memory_subparser(subparsers)
+    build_notices_subparser(subparsers)
     args = parser.parse_args()
 
     # #108 C3: configure logging BEFORE load_dotenv so nothing we
@@ -2183,6 +2187,9 @@ async def run() -> int:
     # of ``FileNotFoundError``.
     if args.subcommand == "memory":
         return await run_memory_cli(args)
+    # #169: offline too, for the same reason.
+    if args.subcommand == "notices":
+        return await run_notices_cli(args)
 
     if args.text:
         if not os.environ.get("ANTHROPIC_API_KEY"):
@@ -2209,12 +2216,14 @@ async def run() -> int:
             text_mode = True
 
     # Before the tools, because the one for notices needs an open store
-    # (#169). None: the heartbeat stays off.
+    # (#169). None: the heartbeat stays off, and that tool is left out.
     job_store = await open_jobs()
     # ADR-0008 Decision 2: one registry per process, closed on every
     # exit path. A tool whose settings are missing is left out, and an
     # empty registry sends no ``tools`` field.
-    registry = ToolRegistry([*canvas_tools(), *stock_tools(), *commute_tools()])
+    registry = ToolRegistry(
+        [*canvas_tools(), *stock_tools(), *commute_tools(), *notice_tools(job_store, Mute())]
+    )
     buffer: ConversationBuffer | None = None
     heartbeat: asyncio.Task[None] | None = None
     try:
