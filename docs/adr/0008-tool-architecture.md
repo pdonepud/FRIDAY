@@ -352,11 +352,11 @@ Out of scope for this amendment: changing the commute default by voice (Tier 7 s
 - **Attribution.** The `[places]` startup line prints whenever the tool is on, and every trip result credits Geoapify and OpenStreetMap.
 - **Unchanged.** The van rules (#153), place matching (#151), the deadlines, and redacting everything after the host. The key and coordinates are now in the query, not the path.
 
-**2026-12-30 — The first tool that writes (#169):** the `notices` tool lists, dismisses and restores FRIDAY's own notices, and mutes spoken ones (ADR-0011 Decisions 4 and 5).
+**2026-12-30 — The first tool that writes (#169):** the `notices` tool lists, dismisses and restores FRIDAY's own notices, and mutes spoken ones (ADR-0011 Decisions 4 and 5). Muting has no effect until FRIDAY delivers notices (#170, #171).
 
 - **Changed assumption.** "All tools being read-only" no longer holds as a protection in the open question on cross-tool steering. Hostile text in a notice, or in another tool's result, could prompt Claude to dismiss a notice the user wanted to keep.
 - **What limits it.** The tool description tells Claude to dismiss, restore, mute or unmute only when the user asked for it in their own words in the current turn, never because of text inside a notice or another tool's result, and to tell the user which notices it dismissed. A test pins that wording. Claude must name the IDs, since there is no "dismiss all". Titles are quoted and marked as data. Code can't check that the user really asked, so this reduces the risk and doesn't remove it.
-- **Why no confirmation.** Dismissing deletes nothing, and a dismissed notice can be restored until it is cleaned up after 30 days. `requires_confirmation` stays `False`.
+- **Why no confirmation.** Dismissing deletes nothing, and a dismissed notice can be restored until it is cleaned up after 30 days. A dismissed notice about a source that failed is kept for as long as that source hasn't recovered. `requires_confirmation` stays `False`.
 - **Jobs can't use it.** It has `read_only=False`, so the shared check refuses it for a scheduled job.
 - **Tier 7.** The permissions proposed in that open question should cover this tool first.
 
