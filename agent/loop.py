@@ -50,12 +50,14 @@ On clean exit:
    stragglers are explicitly cancelled to avoid "Task was destroyed
    but it is pending!" asyncio warnings.
 2. :func:`run` writes ``session.json``. This comes before the tool
-   cleanup because a stuck tool worker can delay steps 3 and 4, and a
+   cleanup because a stuck tool worker can delay steps 4 and 5, and a
    force-stop during that wait must not lose the conversation (#149).
-3. :func:`run` closes the tool registry. Ctrl+C is held during steps 2
-   and 3 (:func:`agent.sigint.hold_sigint`).
-4. Control returns to ``agent.__main__``, whose runner tears down.
-5. If step 2 failed or never ran, the ``atexit`` callback registered by
+3. :func:`run` stops the heartbeat, if it is on, in at most a second
+   (:mod:`agent.proactive`). Its jobs use the tools, so it goes first.
+4. :func:`run` closes the tool registry. Ctrl+C is held during steps 2
+   to 4 (:func:`agent.sigint.hold_sigint`).
+5. Control returns to ``agent.__main__``, whose runner tears down.
+6. If step 2 failed or never ran, the ``atexit`` callback registered by
    :func:`agent.session.register_shutdown_save` writes ``session.json``.
 
 ``session.json`` captures conversation Turn state only; classifier
@@ -63,6 +65,9 @@ writes target ``memory.db`` (a different store), so there is no race
 between the two by design — the drain is best-effort for the
 classifier's independent write path, not a correctness requirement
 for session persistence.
+
+If the heartbeat is on, :mod:`agent.exit_limit` ends the process within
+10 seconds of the Ctrl+C that ended the session, even if a job is stuck.
 
 ## Ctrl+C in voice mode (#143)
 
@@ -76,6 +81,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import sys
@@ -85,7 +91,7 @@ from typing import Final
 
 from dotenv import load_dotenv
 
-from agent import audio, ptt, stt, tts
+from agent import audio, exit_limit, ptt, stt, tts
 from agent.buffer import ConversationBuffer, Turn
 from agent.claude import (
     APIConnectionError,
@@ -108,8 +114,10 @@ from agent.memory import (
     bootstrap_db,
     default_memory_db_path,
     process_turn_for_memory,
+    wait_for_writers,
 )
 from agent.memory_cli import build_memory_subparser, run_memory_cli
+from agent.proactive import open_jobs, start_heartbeat, stop_heartbeat
 from agent.session import (
     default_session_path,
     load_session,
@@ -856,6 +864,7 @@ async def text_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 if not login_failed and list(buffer)[-1] is question:
                     buffer.pop_last()
     finally:
+        exit_limit.session_ends()
         # #101: best-effort drain so classifier writes get a chance to
         # finish on clean exit. See module docstring §Shutdown ordering.
         await _drain_classifier_tasks()
@@ -1690,6 +1699,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
                 # Ctrl+C between two turns: the same exit as at idle.
                 print(_GOODBYE)
                 return 0
+            exit_limit.session_goes_on()
             # #108 C2: per-turn finally resets this; declared here so
             # the finally always sees a bound name even if the inner
             # try exits before the SPEAKING-barged_in branch runs.
@@ -2083,6 +2093,7 @@ async def voice_loop(buffer: ConversationBuffer, registry: ToolRegistry) -> int:
         print(_GOODBYE)
         return 0
     finally:
+        exit_limit.session_ends()
         # #101: best-effort classifier drain FIRST so background
         # memory writes get a chance to finish before we tear down
         # the PTT pipeline. See module docstring §Shutdown ordering.
@@ -2110,7 +2121,7 @@ async def run() -> int:
         0 — clean exit (Ctrl+C at prompt / idle, EOF).
         1 — startup failure (missing API key).
         2 — unrecoverable auth / fatal provider error mid-session.
-        130 — Ctrl+C was pressed while the tool registry was closing.
+        130 — Ctrl+C was pressed during the cleanup, or at the text prompt.
     """
     # Force UTF-8 on stdout so the em dash in both banners and any
     # non-ASCII in Claude's replies render correctly on Windows
@@ -2197,11 +2208,15 @@ async def run() -> int:
             print(f"[audio] {e}; falling back to text mode.")
             text_mode = True
 
+    # Before the tools, because the one for notices needs an open store
+    # (#169). None: the heartbeat stays off.
+    job_store = await open_jobs()
     # ADR-0008 Decision 2: one registry per process, closed on every
     # exit path. A tool whose settings are missing is left out, and an
     # empty registry sends no ``tools`` field.
     registry = ToolRegistry([*canvas_tools(), *stock_tools(), *commute_tools()])
     buffer: ConversationBuffer | None = None
+    heartbeat: asyncio.Task[None] | None = None
     try:
         session_path = default_session_path()
         # #101: load the buffer ONCE — the same instance flows into
@@ -2210,14 +2225,28 @@ async def run() -> int:
         buffer = _init_session_state()
         await _init_memory_db()
         await warm_encoder()
+        if job_store is not None:
+            heartbeat = start_heartbeat(job_store, registry)
+        if heartbeat is not None:
+            exit_limit.begin(
+                functools.partial(save_before_cleanup, buffer, session_path),
+                functools.partial(wait_for_writers, default_memory_db_path()),
+            )
         code = await (text_loop if text_mode else voice_loop)(buffer, registry)
+        exit_limit.session_ends(code)
     finally:
         with hold_sigint() as hold:
+            exit_limit.cleanup_starts(hold)
             # #149: save first, a stuck tool can delay everything below.
             # None: startup failed before the load, so there is nothing
             # to save and an existing file must stay as it is.
-            if buffer is not None:
-                save_before_cleanup(buffer, session_path)
+            if buffer is not None and save_before_cleanup(buffer, session_path):
+                exit_limit.session_saved()
+            # Jobs use the tools, so the heartbeat stops first.
+            cancel_absorbed = await stop_heartbeat(heartbeat)
+            if cancel_absorbed:
+                exit_limit.session_ends(EXIT_INTERRUPTED)
             await registry.aclose()
-    # A held press still ends the process the way Ctrl+C does.
-    return EXIT_INTERRUPTED if hold.pressed else code
+        exit_limit.run_ended()
+    # A held or absorbed press still ends the process the way Ctrl+C does.
+    return EXIT_INTERRUPTED if hold.pressed or cancel_absorbed else code

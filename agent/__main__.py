@@ -3,6 +3,7 @@
 import asyncio
 import sys
 
+from agent import exit_limit
 from agent.loop import run
 from agent.sigint import EXIT_INTERRUPTED, hold_sigint
 
@@ -18,6 +19,9 @@ def main() -> int:
     Presses are held during that wait, so they neither cut it short nor
     change the exit code (#143). ``run()`` saves the session before that
     cleanup (#149); ``atexit`` does it if that save failed.
+
+    If the heartbeat ran, :mod:`agent.exit_limit` ends the process when a
+    stuck job keeps it from exiting (#168).
     """
     code = EXIT_INTERRUPTED
     try:
@@ -25,6 +29,7 @@ def main() -> int:
             try:
                 code = runner.run(run())
             finally:
+                exit_limit.runner_returned(code)
                 with hold_sigint():
                     runner.close()
     except KeyboardInterrupt:

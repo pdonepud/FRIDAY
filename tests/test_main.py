@@ -35,11 +35,15 @@ _CHILD = textwrap.dedent(
     import runpy
     import signal
     import sys
+    import sqlite3
     import threading
+    import time
+    from datetime import timedelta
     from pathlib import Path
 
     repo_root, data_dir = sys.argv[1], Path(sys.argv[2])
     plan = json.loads(sys.argv[3])
+    press_times = []
     sys.path.insert(0, repo_root)
 
     # A missed mock must kill this child, not reach the network.
@@ -49,9 +53,12 @@ _CHILD = textwrap.dedent(
 
     import agent.audio
     import agent.context
+    import agent.heartbeat
+    import agent.job_store
     import agent.loop
     import agent.memory
     import agent.paths
+    import agent.proactive
     import agent.ptt
     import agent.session
     import agent.stt
@@ -66,7 +73,7 @@ _CHILD = textwrap.dedent(
         setattr(owner, name, value)
 
     # Each module holds its own binding of get_data_dir.
-    for module in (agent.paths, agent.memory, agent.session):
+    for module in (agent.paths, agent.memory, agent.session, agent.job_store):
         _patch(module, "get_data_dir", lambda: data_dir)
 
     async def _noop(*_args, **_kwargs):
@@ -85,6 +92,8 @@ _CHILD = textwrap.dedent(
 
     def _press():
         print("<press>")
+        press_times.append(time.time())
+        (data_dir / "presses").write_text(json.dumps(press_times))
         signal.raise_signal(signal.SIGINT)
 
     def _sigint():
@@ -112,6 +121,7 @@ _CHILD = textwrap.dedent(
             if stop == "recording":
                 # The key was still down when the turn was stopped.
                 yield agent.ptt.PTTEvent.RELEASED
+        _before_last_press()
         _sigint()
         await _never()
 
@@ -130,6 +140,11 @@ _CHILD = textwrap.dedent(
         return f"question {turn}"
 
     async def _stream_turn(_messages, _system, _registry):
+        if plan.get("job") and not plan.get("no_job"):
+            await job_started.wait()
+        if plan.get("dies") and turn == 2:
+            while any(t.get_name() == "heartbeat" for t in asyncio.all_tasks()):
+                await asyncio.sleep(0.01)
         if plan["turns"][turn - 1] == "reply":
             _sigint()
             try:
@@ -165,6 +180,95 @@ _CHILD = textwrap.dedent(
             print("<force-stopped>", flush=True)
             os._exit(99)
 
+    # -- #168: the heartbeat with a job that is stuck --------------------
+
+    job_started = asyncio.Event()
+
+    async def _job():
+        if plan.get("dies"):
+            (data_dir / "jobs.db").unlink()
+        job_started.set()
+        if plan["job"] == "thread":
+            await asyncio.to_thread(time.sleep, 60)
+        while plan["job"] == "task":
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                pass
+        return agent.heartbeat.JobResult()
+
+    def _jobs(_registry):
+        every = agent.heartbeat.Every(timedelta(hours=1))
+        return [agent.heartbeat.Job("probe", "probe", every, _job)]
+
+    def _write_slowly(ready):
+        db = sqlite3.connect(data_dir / "memory.db", isolation_level=None)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE late_write (x)")
+        ready.set()
+        time.sleep(plan["memory_write_s"])
+        db.execute("COMMIT")
+
+    def _before_last_press():
+        time.sleep(plan.get("pause_s", 0))
+        if plan.get("locked"):
+            global locker
+            locker = sqlite3.connect(data_dir / "jobs.db", isolation_level=None)
+            locker.execute("BEGIN IMMEDIATE")
+        if plan.get("memory_write_s"):
+            ready = threading.Event()
+            threading.Thread(target=_write_slowly, args=(ready,), daemon=True).start()
+            ready.wait()
+
+    class _SlowTool:
+        def __init__(self, name):
+            self.spec = agent.tools.ToolSpec(name, name, {"type": "object"}, 5.0, True)
+
+        async def aclose(self):
+            print(f"<closing {self.spec.name}>")
+            ends_at = time.monotonic() + plan["tool_close_s"]
+            while time.monotonic() < ends_at:
+                try:
+                    await asyncio.sleep(ends_at - time.monotonic())
+                except asyncio.CancelledError:
+                    if not plan.get("tool_never_closes"):
+                        raise
+
+    def _input(_prompt):
+        global turn
+        turn += 1
+        if turn <= len(plan["turns"]):
+            return f"question {turn}"
+        # What input() does when Ctrl+C is pressed in a console.
+        _before_last_press()
+        _press()
+        raise KeyboardInterrupt
+
+    real_stop = agent.loop.stop_heartbeat
+
+    async def _stop_heartbeat(task):
+        started = time.monotonic()
+        absorbed = await real_stop(task)
+        (data_dir / "stop_s").write_text(str(time.monotonic() - started))
+        return absorbed
+
+    _patch(agent.loop, "stop_heartbeat", _stop_heartbeat)
+    _patch(agent.proactive, "scheduled_jobs", _jobs)
+    if "tool_close_s" in plan:
+        _patch(agent.loop, "canvas_tools", lambda: [_SlowTool(n) for n in ("a", "b", "c")])
+    if plan.get("save_fails"):
+        real_save = agent.session.save_session
+        saves = []
+
+        def _save_session(buffer, path):
+            saves.append(path)
+            return len(saves) > 1 and real_save(buffer, path)
+
+        _patch(agent.session, "save_session", _save_session)
+    if plan.get("text"):
+        import builtins
+
+        _patch(builtins, "input", _input)
     if plan.get("force_stop_in_close"):
         _patch(agent.loop, "canvas_tools", lambda: [_StuckTool()])
     _patch(agent.memory, "classify_turn_for_memory", _noop)
@@ -183,7 +287,7 @@ _CHILD = textwrap.dedent(
     _patch(agent.stt, "detect_barge_in", _never)
     _patch(agent.tts, "synthesize", _synthesize)
 
-    sys.argv = ["agent"]
+    sys.argv = ["agent", "--text"] if plan.get("text") else ["agent"]
     runpy.run_module("agent", run_name="__main__")
     """
 )
@@ -239,6 +343,7 @@ def _run_child(plan, data_dir):
         "ANTHROPIC_API_KEY": "test-key",
         "DEEPGRAM_API_KEY": "test-key",
         "ELEVENLABS_API_KEY": "test-key",
+        "FRIDAY_HEARTBEAT_ENABLED": "1" if plan.get("job") else "",
     }
     # subprocess.run kills the child if the timeout expires.
     return subprocess.run(

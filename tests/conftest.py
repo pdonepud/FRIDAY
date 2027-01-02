@@ -81,6 +81,8 @@ def network_attempts(request, monkeypatch):
     monkeypatch.setenv("CANVAS_CALENDAR_FEED_URL", "")
     # Likewise, or every ``run()`` test would load yfinance.
     monkeypatch.setenv("FRIDAY_STOCKS_ENABLED", "")
+    # Off, or a developer's .env would start the heartbeat in ``run()`` tests.
+    monkeypatch.setenv("FRIDAY_HEARTBEAT_ENABLED", "")
     # The key is a secret and the locations are real addresses.
     for name in (
         "GEOAPIFY_API_KEY",
