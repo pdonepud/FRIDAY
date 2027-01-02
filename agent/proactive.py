@@ -89,6 +89,11 @@ async def stop_heartbeat(task: asyncio.Task[None] | None) -> bool:
     loop = asyncio.get_running_loop()
     give_up_at = loop.time() + _STOP_S
     absorbed = False
+    try:
+        # The wait below is skipped if the heartbeat has already stopped.
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        absorbed = True
     while not task.done() and (left := give_up_at - loop.time()) > 0:
         try:
             await asyncio.wait({task}, timeout=left)

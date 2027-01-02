@@ -167,13 +167,15 @@ async def _never_ends():
             pass
 
 
-@pytest.mark.parametrize("pending_cancel", [False, True])
-async def test_stopping_is_capped_and_absorbs_a_pending_cancel(pending_cancel):
+@pytest.mark.parametrize("cancel", [None, "before", "during"])
+async def test_stopping_is_capped_and_absorbs_a_cancel(cancel):
     async def caller():
         task = asyncio.create_task(_never_ends())
         await asyncio.sleep(0)
-        if pending_cancel:
+        if cancel == "before":
             asyncio.current_task().cancel()
+        elif cancel == "during":
+            asyncio.get_running_loop().call_later(0.3, asyncio.current_task().cancel)
         started = time.perf_counter()
         absorbed = await proactive.stop_heartbeat(task)
         took = time.perf_counter() - started
@@ -181,9 +183,21 @@ async def test_stopping_is_capped_and_absorbs_a_pending_cancel(pending_cancel):
         return absorbed, took, task
 
     absorbed, took, task = await asyncio.create_task(caller())
-    assert absorbed is pending_cancel
+    assert absorbed is (cancel is not None)
     assert 0.9 < took < 1.3
     await task
+
+
+async def test_a_stopped_heartbeat_still_absorbs_a_pending_cancel():
+    async def caller():
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.wait({task})
+        asyncio.current_task().cancel()
+        absorbed = await proactive.stop_heartbeat(task)
+        await asyncio.sleep(0)  # the next step of the cleanup isn't cut off
+        return absorbed
+
+    assert await asyncio.create_task(caller()) is True
 
 
 async def test_stopping_nothing():
@@ -287,6 +301,17 @@ _STUCK = {
         {**_VOICE, "job": "task", "tool_close_s": 60, "tool_never_closes": True},
         0,
     ),
+    # The second press comes while that tool is closing.
+    "press-while-closing": (
+        {
+            **_VOICE,
+            "job": "task",
+            "tool_close_s": 60,
+            "tool_never_closes": True,
+            "presses_in_close": 1,
+        },
+        130,
+    ),
     "worst-case-text": ({**_TEXT, "job": "task", "locked": True, "tool_close_s": 60}, 130),
     "memory-write": ({**_VOICE, "job": "thread", "memory_write_s": 5}, 0),
     # The first press only stops a reply, 4 s before the one that exits.
@@ -324,7 +349,9 @@ def test_one_ctrl_c_ends_a_session_with_a_stuck_job(stuck_children, scenario):
     assert result.returncode == code, detail
     assert "Traceback" not in result.stderr, detail
     presses = json.loads((data_dir / "presses").read_text())
-    assert ended_at - presses[-1] <= 10, detail
+    # The one that ended the session. Later ones don't give it more time.
+    ending = presses[0] if "presses_in_close" in plan else presses[-1]
+    assert ended_at - ending <= 10, detail
     if scenario == "after-a-stopped-reply":
         # The tools had nearly all of the time since the second press.
         assert len(presses) == 2
@@ -361,3 +388,12 @@ def test_the_conversation_goes_on_when_the_heartbeat_stops(tmp_path):
     assert result.stdout.count("[jobs] Stopped: it is missing or damaged.") == 1
     session = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
     assert len(session["turns"]) == 4
+
+
+def test_the_tools_close_when_the_heartbeat_stopped_before_ctrl_c(tmp_path):
+    plan = {"turns": [None, None], "text": True, "job": "off", "dies": True, "tool_close_s": 0.05}
+    result = _run_child(plan, tmp_path)
+    assert result.returncode == 130, result
+    assert result.stdout.count("[jobs] Stopped: it is missing or damaged.") == 1
+    assert [n for n in "abc" if f"<closing {n}>" in result.stdout] == ["a", "b", "c"]
+    assert "<registry closed>" in result.stdout

@@ -18,7 +18,6 @@ There is one limit per process. Every function here does nothing until
 
 from __future__ import annotations
 
-import logging
 import os
 import signal
 import sys
@@ -27,9 +26,7 @@ from collections.abc import Callable
 from time import monotonic
 from typing import Any, Final
 
-from agent.sigint import EXIT_INTERRUPTED
-
-_log = logging.getLogger("agent.exit_limit")
+from agent.sigint import EXIT_INTERRUPTED, SigintHold
 
 #: Longest time from Ctrl+C to the end of the process.
 TOTAL_S: Final[float] = 10.0
@@ -54,6 +51,7 @@ class _ExitLimit:
         self.saved = False
         self.code = EXIT_INTERRUPTED
         self.code_is_final = False
+        self.cleanup_hold: SigintHold | None = None
 
     # -- When Ctrl+C was pressed -------------------------------------------
 
@@ -93,11 +91,17 @@ class _ExitLimit:
         if self._run_ended.wait(max(0.0, last_work_at - monotonic())):
             left = min(AFTER_RUN_S, last_work_at - monotonic())
             threading.Event().wait(max(0.0, left))
-        _log.debug("exit limit reached")
-        # Each in a thread of its own, because each of them can block.
+        # Each in a thread of its own, because each of them can block. So
+        # can logging, if nothing reads stderr: don't log in this thread.
         _call_until(self._finish_writes, self._ends_at - _FLUSH_S)
         _call_until(_flush, self._ends_at)
-        _end_process(self.code)
+        _end_process(self._exit_code())
+
+    def _exit_code(self) -> int:
+        hold = self.cleanup_hold
+        if not self.code_is_final and hold is not None and hold.pressed:
+            return EXIT_INTERRUPTED
+        return self.code
 
     def _finish_writes(self) -> None:
         if not self.saved:
@@ -151,6 +155,16 @@ def session_ends(code: int = EXIT_INTERRUPTED) -> None:
         if not _limit.code_is_final:
             _limit.code = code
         _limit.arm()
+
+
+def cleanup_starts(hold: SigintHold) -> None:
+    """Give the hold around ``run()``'s cleanup.
+
+    A press during it makes the exit code 130. If the cleanup is stuck,
+    ``run()`` can't return that itself.
+    """
+    if _limit is not None:
+        _limit.cleanup_hold = hold
 
 
 def session_saved() -> None:

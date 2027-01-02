@@ -2236,6 +2236,7 @@ async def run() -> int:
         exit_limit.session_ends(code)
     finally:
         with hold_sigint() as hold:
+            exit_limit.cleanup_starts(hold)
             # #149: save first, a stuck tool can delay everything below.
             # None: startup failed before the load, so there is nothing
             # to save and an existing file must stay as it is.

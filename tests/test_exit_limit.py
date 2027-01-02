@@ -7,6 +7,7 @@ The real one runs in child processes, in ``test_proactive.py``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import sqlite3
 import threading
@@ -15,6 +16,7 @@ import time
 import pytest
 
 from agent import exit_limit, memory
+from agent.sigint import hold_sigint
 
 
 class Ended:
@@ -56,6 +58,8 @@ def test_nothing_happens_when_the_heartbeat_is_off(ended):
     handler = signal.getsignal(signal.SIGINT)
     exit_limit.session_goes_on()
     exit_limit.session_ends(2)
+    with hold_sigint() as hold:
+        exit_limit.cleanup_starts(hold)
     exit_limit.session_saved()
     exit_limit.run_ended()
     exit_limit.runner_returned(0)
@@ -95,6 +99,29 @@ def test_the_total_holds_whatever_is_stuck(ended, monkeypatch, stuck):
     assert ended.at - pressed < 1.1
 
 
+def test_a_blocked_log_does_not_hold_up_the_end(ended, monkeypatch):
+    """With ``--debug``, when nothing reads stderr."""
+    release = threading.Event()
+
+    class Blocked(logging.Handler):
+        def emit(self, _record):
+            release.wait(5)
+
+    log = logging.getLogger("agent")
+    monkeypatch.setattr(log, "handlers", [Blocked()])
+    level = log.level
+    log.setLevel(logging.DEBUG)
+    try:
+        _begin()
+        started = time.monotonic()
+        exit_limit.session_ends(0)
+        assert ended.wait()
+        assert ended.at - started < 1.1
+    finally:
+        release.set()
+        log.setLevel(level)
+
+
 def test_a_press_that_only_stopped_a_turn_does_not_count(ended):
     _begin()
     signal.raise_signal(signal.SIGINT)
@@ -125,6 +152,21 @@ def test_the_code_from_main_is_final(ended):
     exit_limit.run_ended()
     assert ended.wait()
     assert ended.code == 130
+
+
+@pytest.mark.parametrize(("run_returned", "code"), [(False, 130), (True, 0)])
+def test_a_press_while_the_cleanup_is_stuck(ended, run_returned, code):
+    """It makes the code 130, unless ``run()`` has already returned one."""
+    _begin()
+    exit_limit.session_ends(0)
+    with hold_sigint() as hold:
+        exit_limit.cleanup_starts(hold)
+        if run_returned:
+            exit_limit.runner_returned(0)
+        signal.raise_signal(signal.SIGINT)
+        assert hold.pressed
+        assert ended.wait()
+    assert ended.code == code
 
 
 @pytest.mark.parametrize("saved", [True, False])
