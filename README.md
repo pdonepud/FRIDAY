@@ -167,8 +167,11 @@ turned off, and a `[tools] ... is disabled` line at startup says why.
 
 **Scheduled checks** (Tier 6) are off unless `FRIDAY_HEARTBEAT_ENABLED` is
 `1`. They run only while FRIDAY is open. There are no checks yet, so for
-now turning it on only lets you ask FRIDAY about her notices. Their state is
-in `jobs.db` in FRIDAY's data folder. If that file is damaged, in use or from
+now turning it on only lets you ask FRIDAY about her notices. In text mode,
+an urgent reminder appears above the line you are typing, and other notices
+before the next prompt. Outside a terminal, such as with piped input, all of
+them wait for the next prompt. Voice mode doesn't announce them yet. Their
+state is in `jobs.db` in FRIDAY's data folder. If that file is damaged, in use or from
 a newer version, a `[jobs]` line says so and everything else works. With
 checks on, FRIDAY exits at most 10 seconds after Ctrl+C, even if one is stuck.
 

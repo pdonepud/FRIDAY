@@ -611,13 +611,13 @@ async def session(monkeypatch):
     async def noop(*_args):
         return None
 
-    async def conversation(_buffer, registry):
+    async def conversation(_buffer, registry, _delivery=None):
         registries.append(registry)
         return 0
 
-    def start(store, registry):
+    def start(store, registry, on_notices):
         stores.append(store)
-        return real_start(store, registry)
+        return real_start(store, registry, on_notices)
 
     real_start = agent.loop.start_heartbeat
     monkeypatch.setattr(sys, "argv", ["agent", "--text"])

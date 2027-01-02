@@ -59,6 +59,7 @@ _CHILD = textwrap.dedent(
     import agent.memory
     import agent.paths
     import agent.proactive
+    import agent.prompt
     import agent.ptt
     import agent.session
     import agent.stt
@@ -90,10 +91,13 @@ _CHILD = textwrap.dedent(
     async def _never(*_args, **_kwargs):
         await asyncio.Event().wait()
 
-    def _press():
+    def _note_press():
         print("<press>")
         press_times.append(time.time())
         (data_dir / "presses").write_text(json.dumps(press_times))
+
+    def _press():
+        _note_press()
         signal.raise_signal(signal.SIGINT)
 
     def _sigint():
@@ -236,6 +240,8 @@ _CHILD = textwrap.dedent(
 
     def _input(_prompt):
         global turn
+        if plan.get("job"):
+            print("<blocking input>")
         turn += 1
         if turn <= len(plan["turns"]):
             return f"question {turn}"
@@ -243,6 +249,20 @@ _CHILD = textwrap.dedent(
         _before_last_press()
         _press()
         raise KeyboardInterrupt
+
+    real_ask = agent.prompt.Prompt.ask
+
+    async def _ask(self, message):
+        # Types into the real prompt, Ctrl+C included.
+        global turn
+        turn += 1
+        if turn <= len(plan["turns"]):
+            keyboard.send_text(f"question {turn}\\r")
+        else:
+            _before_last_press()
+            _note_press()
+            keyboard.send_text("\\x03")
+        return await real_ask(self, message)
 
     real_stop = agent.loop.stop_heartbeat
 
@@ -269,6 +289,18 @@ _CHILD = textwrap.dedent(
         import builtins
 
         _patch(builtins, "input", _input)
+    if plan.get("prompt"):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        # Kept in variables, because being collected would close them.
+        pipe = create_pipe_input()
+        keyboard = pipe.__enter__()
+        session = create_app_session(input=keyboard, output=DummyOutput())
+        session.__enter__()
+        _patch(agent.prompt, "_in_terminal", lambda: True)
+        _patch(agent.prompt.Prompt, "ask", _ask)
     if plan.get("force_stop_in_close"):
         _patch(agent.loop, "canvas_tools", lambda: [_StuckTool()])
     _patch(agent.memory, "classify_turn_for_memory", _noop)
